@@ -278,6 +278,11 @@ class OdooConsumptionService:
                 "mo_id": mo_id,
             }
 
+            if self.settings.odoo_business_category_id is not None:
+                payload["business_category_id"] = self.settings.odoo_business_category_id
+            if self.settings.odoo_business_category_name:
+                payload["business_category_name"] = self.settings.odoo_business_category_name
+
             if quantity and quantity > 0:
                 payload["quantity"] = float(quantity)
 
@@ -553,6 +558,10 @@ class OdooConsumptionService:
                     "timestamp": timestamp,
                     "mo_id": mo_id,
                 }
+                if self.settings.odoo_business_category_id is not None:
+                    payload["business_category_id"] = self.settings.odoo_business_category_id
+                if self.settings.odoo_business_category_name:
+                    payload["business_category_name"] = self.settings.odoo_business_category_name
 
                 try:
                     response = await client.post(

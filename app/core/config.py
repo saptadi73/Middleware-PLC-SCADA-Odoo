@@ -39,6 +39,17 @@ class Settings(BaseSettings):
     odoo_db: str = Field(..., validation_alias="ODOO_DB")
     odoo_username: str = Field(..., validation_alias="ODOO_USERNAME")
     odoo_password: str = Field(..., validation_alias="ODOO_PASSWORD")
+    # Optional Odoo Business Category scope. Odoo remains the authority for
+    # effective_business_category_ids and server-side access validation.
+    odoo_business_category_id: int | None = Field(
+        default=None, validation_alias="ODOO_BUSINESS_CATEGORY_ID"
+    )
+    odoo_business_category_name: str | None = Field(
+        default=None, validation_alias="ODOO_BUSINESS_CATEGORY_NAME"
+    )
+    odoo_scada_api_mode: str = Field(
+        default="business_category", validation_alias="ODOO_SCADA_API_MODE"
+    )
 
     # Scheduler Master Control
     enable_auto_sync: bool = Field(default=False, validation_alias="ENABLE_AUTO_SYNC")

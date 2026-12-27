@@ -8,6 +8,16 @@ from app.core.config import get_settings
 logger = logging.getLogger(__name__)
 
 
+def _business_category_params(settings) -> Dict[str, Any]:
+    """Return an optional BC scope without overriding Odoo server rules."""
+    params: Dict[str, Any] = {}
+    if settings.odoo_business_category_id is not None:
+        params["business_category_id"] = settings.odoo_business_category_id
+    if settings.odoo_business_category_name:
+        params["business_category_name"] = settings.odoo_business_category_name
+    return params
+
+
 async def authenticate_odoo(client: httpx.AsyncClient) -> Dict[str, Any]:
     """
     Authenticate ke Odoo dan return session info.
@@ -57,15 +67,16 @@ async def fetch_mo_list_detailed(limit: int = 10, offset: int = 0) -> Dict[str, 
     settings = get_settings()
 
     base_url = settings.odoo_base_url.rstrip("/")
-    mo_list_url = f"{base_url}/api/scada/mo-list-detailed"
+    use_bc_api = settings.odoo_scada_api_mode.lower() in {"business_category", "bc"}
+    endpoint = "/api/scada/bc/mo-list-detailed" if use_bc_api else "/api/scada/mo-list-detailed"
+    mo_list_url = f"{base_url}{endpoint}"
 
-    mo_list_payload = {
+    params = {"limit": limit, "offset": offset}
+    params.update(_business_category_params(settings))
+    mo_list_payload = params if use_bc_api else {
         "jsonrpc": "2.0",
         "method": "call",
-        "params": {
-            "limit": limit,
-            "offset": offset,
-        },
+        "params": params,
     }
 
     # Use persistent client to maintain cookies across requests
