@@ -7,11 +7,11 @@ import json
 import hashlib
 import logging
 import re
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, cast
+
+import httpx
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal
@@ -22,10 +22,16 @@ from app.services.fins_frames import (
     build_memory_read_frame,
     parse_memory_read_response,
 )
+from app.services.odoo_response import unwrap_odoo_response
 from app.services.plc_handshake_service import get_handshake_service
 from sqlalchemy import select
 
 logger = logging.getLogger(__name__)
+
+# Status yang hasilnya di Odoo tidak pasti: tidak boleh dikirim ulang otomatis,
+# karena endpoint material-consumption bersifat menambah (akumulasi).
+UNRESOLVED_STATUSES = ("sending", "unknown")
+MAX_REASONABLE_CONSUMPTION_KG = 5000.0
 
 
 class PLCManualWeighingService:
@@ -58,7 +64,6 @@ class PLCManualWeighingService:
         self._consumption_scale = 100
         self.reference_status: Dict[str, Any] = {}
         self._load_reference()
-        self.base_url = self.settings.odoo_base_url
         self.handshake_service = get_handshake_service()
 
     def _reset_reference_state(self) -> None:
@@ -561,6 +566,8 @@ class PLCManualWeighingService:
             if len(words) >= 2:
                 # Combine 2 words into 32-bit value (big-endian)
                 raw_value = (words[0] << 16) | words[1]
+                if raw_value > 2147483647:
+                    raw_value -= 4294967296
             else:
                 # Fallback to single word if only 1 word provided
                 raw_value = words[0]
@@ -765,82 +772,64 @@ class PLCManualWeighingService:
         consumption = data.get("consumption", 0)
         if not isinstance(consumption, (int, float)) or consumption <= 0:
             return False, f"Invalid consumption quantity: {consumption}"
+        if consumption > MAX_REASONABLE_CONSUMPTION_KG:
+            return False, f"Consumption out of range: {consumption}"
         
         return True, None
     
-    def sync_to_odoo(self, data: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+    def sync_to_odoo(self, data: Dict[str, Any]) -> Tuple[str, Optional[str]]:
         """
-        Sync manual weighing data ke Odoo material consumption API.
-        
-        Uses endpoint: POST /api/scada/material-consumption
-        
-        Returns: (sync_success, error_message)
+        Kirim satu timbangan ke POST /api/scada/material-consumption.
+
+        Returns (outcome, error):
+        - "ok": Odoo mencatat konsumsi
+        - "rejected": pasti tidak tercatat, aman dikirim ulang
+        - "unknown": request terkirim tetapi hasilnya tidak diketahui
         """
-        try:
-            mo_id = data.get("mo_id", "").strip()
-            product_id = data.get("product_id", data.get("product_tmpl_id", 0))
-            consumption = data.get("consumption", 0)
-            
-            payload = {
-                "mo_id": mo_id,
-                "product_id": product_id,
-                "product_tmpl_id": product_id,
-                "quantity": consumption,
-                "equipment_id": "WEIGH_SCALE_01",  # Manual weighing station ID
-                "timestamp": data.get("timestamp", datetime.now().isoformat()),
-            }
-            
-            # Get session cookies if needed
-            cookies = None
-            session_id = getattr(self.settings, "ODOO_SESSION_ID", None)
-            if session_id:
-                cookies = {"session_id": session_id}
-            
-            # POST to Odoo API
-            endpoint = f"{self.base_url}/api/scada/material-consumption"
-            body = json.dumps(payload).encode("utf-8")
-            headers = {"Content-Type": "application/json"}
-            if cookies:
-                headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        base_url = self.settings.odoo_base_url.rstrip("/")
+        payload = {
+            "mo_id": str(data.get("mo_id") or "").strip(),
+            # PLC menyimpan Product Template ID. product_id sengaja tidak dikirim:
+            # Odoo mendahulukannya sebagai ID varian dan bisa memilih produk lain.
+            "product_tmpl_id": data.get("product_tmpl_id") or data.get("product_id"),
+            "quantity": data.get("consumption", 0),
+            "equipment_id": "WEIGH_SCALE_01",  # Manual weighing station ID
+            "timestamp": data.get("timestamp") or datetime.now().isoformat(),
+        }
 
-            req = urllib.request.Request(
-                endpoint,
-                data=body,
-                headers=headers,
-                method="POST",
-            )
-
-            with urllib.request.urlopen(req, timeout=10) as response:
-                raw = response.read().decode("utf-8")
-                status_code = int(getattr(response, "status", 200))
+        with httpx.Client(timeout=10.0) as client:
+            try:
+                response = client.post(
+                    f"{base_url}/api/scada/authenticate",
+                    json={
+                        "db": self.settings.odoo_db,
+                        "login": self.settings.odoo_username,
+                        "password": self.settings.odoo_password,
+                    },
+                )
+                response.raise_for_status()
+                auth = unwrap_odoo_response(response.json())
+            except (httpx.HTTPError, ValueError) as exc:
+                return "rejected", f"Odoo auth failed: {exc}"
+            if auth.get("status") != "success":
+                return "rejected", f"Odoo auth failed: {auth.get('message')}"
 
             try:
-                result = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                result = {"message": raw}
+                response = client.post(
+                    f"{base_url}/api/scada/material-consumption", json=payload
+                )
+                response.raise_for_status()
+                result = unwrap_odoo_response(response.json())
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                return "rejected", f"Cannot connect to Odoo: {exc}"
+            except (httpx.HTTPError, ValueError) as exc:
+                return "unknown", f"No clear answer from Odoo: {exc!r}"
 
-            if status_code != 200:
-                error = str(result.get("message") or raw or "Unknown error")
-                logger.error(f"Odoo API error: {error}")
-                return False, f"Odoo sync failed: {error}"
+        if result.get("status") != "success":
+            return "rejected", str(result.get("message") or "Unknown error")
+        logger.info("Synced manual weighing to Odoo for MO: %s", payload["mo_id"])
+        return "ok", None
 
-            if result.get("status") != "success":
-                error = result.get("message", "Unknown error")
-                logger.error(f"Odoo API returned error: {error}")
-                return False, error
-            
-            logger.info(f"Successfully synced weighing data to Odoo for MO: {mo_id}")
-            return True, None
-        
-        except urllib.error.URLError as e:
-            error = f"Request error: {str(e)}"
-            logger.error(error)
-            return False, error
-        except Exception as e:
-            error = f"Unexpected error: {str(e)}"
-            logger.error(error)
-            return False, error
-    
     def mark_handshake(self, handshake_address: Optional[int] = None) -> bool:
         """
         Mark handshake flag manual weighing = 1 setelah successful sync ke Odoo.
@@ -874,54 +863,67 @@ class PLCManualWeighingService:
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
 
-    def _find_pending_retry_record(self, data: Dict[str, Any]) -> Optional[ManualWeighingSync]:
-        payload_hash = self._build_retry_payload_hash(data)
-        reference_key = str(data.get("reference_key") or "")
-        handshake_address = int(data.get("handshake_address") or 0)
-
-        session = SessionLocal()
-        try:
+    def _find_open_record(self, data: Dict[str, Any]) -> Optional[ManualWeighingSync]:
+        """Catatan terakhir untuk timbangan ini yang belum di-ack ke PLC."""
+        with SessionLocal() as session:
             stmt = (
                 select(ManualWeighingSync)
                 .where(
-                    ManualWeighingSync.payload_hash == payload_hash,
-                    ManualWeighingSync.reference_key == reference_key,
-                    ManualWeighingSync.handshake_address == handshake_address,
+                    ManualWeighingSync.payload_hash == self._build_retry_payload_hash(data),
                     ManualWeighingSync.handshake_marked_at.is_(None),
                 )
-                .order_by(ManualWeighingSync.odoo_synced_at.desc())
+                .order_by(ManualWeighingSync.created_at.desc())
             )
             return session.execute(stmt).scalars().first()
-        except Exception as exc:
-            logger.error("Failed checking manual weighing retry record: %s", exc)
-            return None
-        finally:
-            session.close()
 
-    def _record_successful_sync(self, data: Dict[str, Any]) -> Any:
-        session = SessionLocal()
-        try:
-            record = ManualWeighingSync(
-                reference_key=str(data.get("reference_key") or ""),
-                handshake_address=int(data.get("handshake_address") or 0),
-                batch_no=int(data.get("batch") or 0),
-                mo_id=str(data.get("mo_id") or "").strip(),
-                product_id=int(data.get("product_id") or data.get("product_tmpl_id") or 0),
-                consumption=float(data.get("consumption") or 0.0),
-                payload_hash=self._build_retry_payload_hash(data),
-                status="pending_handshake",
-                odoo_synced_at=datetime.now(timezone.utc),
-            )
-            session.add(record)
+    def _begin_send(self, data: Dict[str, Any], record_id: Any = None) -> Any:
+        """Catat niat kirim sebelum request, agar crash/timeout tidak dikirim dua kali."""
+        with SessionLocal() as session:
+            record = session.get(ManualWeighingSync, record_id) if record_id else None
+            if record is None:
+                record = ManualWeighingSync(
+                    reference_key=str(data.get("reference_key") or ""),
+                    handshake_address=int(data.get("handshake_address") or 0),
+                    batch_no=int(data.get("batch") or 0),
+                    mo_id=str(data.get("mo_id") or "").strip(),
+                    product_id=int(data.get("product_id") or data.get("product_tmpl_id") or 0),
+                    consumption=float(data.get("consumption") or 0.0),
+                    payload_hash=self._build_retry_payload_hash(data),
+                )
+                session.add(record)
+            record.status = "sending"
             session.commit()
-            session.refresh(record)
             return record.id
-        except Exception as exc:
-            session.rollback()
-            logger.error("Failed recording successful manual weighing sync: %s", exc)
-            return None
-        finally:
-            session.close()
+
+    def _set_status(self, record_id: Any, status: str, error: Optional[str] = None) -> None:
+        with SessionLocal() as session:
+            record = session.get(ManualWeighingSync, record_id)
+            record.status = status
+            record.last_error = error
+            record.updated_at = datetime.now(timezone.utc)
+            if status == "pending_handshake":
+                record.odoo_synced_at = datetime.now(timezone.utc)
+            session.commit()
+
+    @staticmethod
+    def list_unresolved(session: Any) -> List[ManualWeighingSync]:
+        stmt = (
+            select(ManualWeighingSync)
+            .where(ManualWeighingSync.status.in_(UNRESOLVED_STATUSES))
+            .order_by(ManualWeighingSync.created_at)
+        )
+        return list(session.execute(stmt).scalars())
+
+    @staticmethod
+    def resolve(session: Any, record_id: Any, applied: bool) -> bool:
+        """applied=True: tinggal ack PLC. applied=False: boleh dikirim ulang."""
+        record = session.get(ManualWeighingSync, record_id)
+        if record is None or record.status not in UNRESOLVED_STATUSES:
+            return False
+        record.status = "pending_handshake" if applied else "failed"
+        record.updated_at = datetime.now(timezone.utc)
+        session.commit()
+        return True
 
     def _mark_retry_completed(self, record_id: Any) -> None:
         if not record_id:
@@ -961,6 +963,39 @@ class PLCManualWeighingService:
         finally:
             session.close()
     
+    def _sync_slot(self, slot_key: str, data: Dict[str, Any]) -> bool:
+        """Kirim satu timbangan tepat sekali, lalu ack ke PLC."""
+        record = self._find_open_record(data)
+        record_id = record.id if record is not None else None
+        status = record.status if record is not None else None
+
+        if status in UNRESOLVED_STATUSES:
+            logger.error(
+                "[%s] Timbangan MO %s statusnya di Odoo tidak pasti. Cek MO di Odoo, lalu "
+                "POST /api/admin/manual-weighing/%s/resolve?applied=true|false",
+                slot_key,
+                data.get("mo_id"),
+                record_id,
+            )
+            return False
+
+        if status != "pending_handshake":
+            record_id = self._begin_send(data, record_id)
+            outcome, error = self.sync_to_odoo(data)
+            if outcome != "ok":
+                self._set_status(
+                    record_id, "failed" if outcome == "rejected" else "unknown", error
+                )
+                logger.error("[%s] Sync %s: %s", slot_key, outcome, error)
+                return False
+            self._set_status(record_id, "pending_handshake")
+
+        if not self.mark_handshake(int(data["handshake_address"])):
+            self._update_retry_error(record_id, "Handshake write failed after Odoo success")
+            return False
+        self._mark_retry_completed(record_id)
+        return True
+
     def read_and_sync(self) -> bool:
         """
         Main workflow: Read all configured slots → Validate → Sync → Mark Handshake.
@@ -1006,57 +1041,15 @@ class PLCManualWeighingService:
                     has_failure = True
                     continue
 
-                pending_retry = self._find_pending_retry_record(weighing_data)
-                if pending_retry is not None:
-                    logger.warning(
-                        "[%s] Found pending retry after prior Odoo success; skipping Odoo re-sync and retrying handshake only",
-                        slot_key,
-                    )
-                    handshake_address = weighing_data.get("handshake_address")
-                    if not self.mark_handshake(
-                        int(handshake_address) if isinstance(handshake_address, (int, float)) else None
-                    ):
-                        self._update_retry_error(
-                            pending_retry.id,
-                            "Handshake retry failed after prior Odoo success",
-                        )
+                try:
+                    if self._sync_slot(slot_key, weighing_data):
+                        processed_count += 1
+                    else:
                         has_failure = True
-                        continue
-
-                    self._mark_retry_completed(pending_retry.id)
-                    processed_count += 1
-                    continue
-
-                sync_ok, sync_error = self.sync_to_odoo(weighing_data)
-                if not sync_ok:
-                    logger.error("[%s] Sync failed: %s", slot_key, sync_error)
+                except Exception as exc:
+                    # Tanpa catatan DB tidak ada perlindungan duplikat: jangan kirim.
+                    logger.error("[%s] Manual weighing not processed: %s", slot_key, exc)
                     has_failure = True
-                    continue
-
-                retry_record_id = self._record_successful_sync(weighing_data)
-                if retry_record_id is None:
-                    logger.error(
-                        "[%s] Odoo sync succeeded but retry marker could not be persisted; duplicate protection is unavailable if handshake fails",
-                        slot_key,
-                    )
-
-                handshake_address = weighing_data.get("handshake_address")
-                if not self.mark_handshake(
-                    int(handshake_address) if isinstance(handshake_address, (int, float)) else None
-                ):
-                    self._update_retry_error(
-                        retry_record_id,
-                        "Odoo sync succeeded but handshake write failed",
-                    )
-                    logger.error(
-                        "[%s] Odoo sync succeeded but failed to mark handshake; this slot may be retried and can duplicate downstream processing",
-                        slot_key,
-                    )
-                    has_failure = True
-                    continue
-
-                self._mark_retry_completed(retry_record_id)
-                processed_count += 1
 
             logger.info(
                 "Manual weighing read and sync cycle finished: processed=%s slots=%s failure=%s",

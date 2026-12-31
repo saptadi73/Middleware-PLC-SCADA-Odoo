@@ -4,6 +4,7 @@ Admin routes untuk manage scheduler, mo_batch table, dan monitoring
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -21,7 +22,12 @@ from app.db.session import get_db
 from app.models.system_log import SystemLog
 from app.models.tablesmo_batch import TableSmoBatch
 from app.services.mo_history_service import get_mo_history_service
-from app.services.odoo_consumption_service import get_consumption_service
+from app.services.mo_batch_service import build_plc_batch_data
+from app.services.odoo_consumption_service import (
+    build_odoo_batch_payload,
+    get_consumption_service,
+    get_sync_failure,
+)
 from app.services.plc_handshake_service import get_handshake_service
 from app.services.plc_manual_weighing_service import get_manual_weighing_service
 from app.services.plc_write_service import get_plc_write_service
@@ -490,7 +496,7 @@ async def get_realtime_monitoring(db: Session = Depends(get_db)) -> Any:
                         else 0.0
                     )
                     for letter in "abcdefghijklm"
-                    if getattr(batch, f"actual_consumption_silo_{letter}", 0) > 0
+                    if (getattr(batch, f"actual_consumption_silo_{letter}") or 0) > 0
                 },
             }
             
@@ -738,7 +744,7 @@ async def get_batch_history(
                         else 0.0
                     )
                     for letter in "abcdefghijklm"
-                    if getattr(history, f"actual_consumption_silo_{letter}", 0) > 0
+                    if (getattr(history, f"actual_consumption_silo_{letter}") or 0) > 0
                 },
             }
             for history in histories
@@ -758,7 +764,7 @@ async def get_batch_history(
         raise
 
 
-@router.get("/admin/history/{mo_id}")
+@router.get("/admin/history/{mo_id:path}")
 async def get_batch_history_by_mo(
     mo_id: str,
     db: Session = Depends(get_db),
@@ -802,7 +808,7 @@ async def get_batch_history_by_mo(
                         else 0.0
                     )
                     for letter in "abcdefghijklm"
-                    if getattr(history, f"actual_consumption_silo_{letter}", 0) > 0
+                    if (getattr(history, f"actual_consumption_silo_{letter}") or 0) > 0
                 },
             },
         }
@@ -811,14 +817,18 @@ async def get_batch_history_by_mo(
         raise
 
 
-@router.post("/admin/manual/retry-push-odoo/{mo_id}")
+@router.post("/admin/manual/retry-push-odoo/{mo_id:path}")
 async def retry_push_to_odoo(
     mo_id: str,
+    confirm_incomplete: bool = Query(default=False),
     db: Session = Depends(get_db),
 ) -> Any:
     """
     Manual retry untuk push completed batch ke Odoo.
     Berguna jika sebelumnya gagal update ke Odoo.
+
+    Batch yang ditahan (hold_reason) hanya dikirim dengan confirm_incomplete=true.
+    Nilai yang tidak valid tidak ikut terkirim; lengkapi manual di MO Odoo.
     """
     try:
         # Find batch by mo_id
@@ -840,27 +850,17 @@ async def retry_push_to_odoo(
         
         logger.info(f"Manual retry push to Odoo for MO {mo_id}")
         
-        # Prepare batch data dengan naming konsisten
-        # Field di DB: actual_consumption_silo_{letter}
-        # Field di payload: consumption_silo_{letter} (contract process_batch_consumption)
-        batch_data = {
-            "status_manufacturing": 1,
-            "actual_weight_quantity_finished_goods": (
-                float(batch.actual_weight_quantity_finished_goods)  # type: ignore
-                if batch.actual_weight_quantity_finished_goods is not None  # type: ignore
-                else 0.0
-            ),
-        }
-        
-        # Map actual consumption -> consumption untuk Odoo API
-        for letter in "abcdefghijklm":
-            actual_field = f"actual_consumption_silo_{letter}"
-            consumption_field = f"consumption_silo_{letter}"
-            
-            if hasattr(batch, actual_field):
-                value = getattr(batch, actual_field)
-                if value is not None and value > 0:
-                    batch_data[consumption_field] = float(value)
+        hold_reason = batch.hold_reason
+        if hold_reason and not confirm_incomplete:
+            return {
+                "status": "error",
+                "message": (
+                    f"Batch {mo_id} ditahan: {hold_reason}. Periksa nilainya, lalu "
+                    "ulangi dengan confirm_incomplete=true."
+                ),
+            }
+
+        batch_data = build_odoo_batch_payload(batch)
         
         # Push to Odoo
         consumption_service = get_consumption_service(db)
@@ -871,12 +871,14 @@ async def retry_push_to_odoo(
             batch_data=batch_data
         )
         
-        if result.get("success"):
+        sync_failure = get_sync_failure(result)
+        if sync_failure is None:
             # Archive + delete atomically in one transaction
             history_service = get_mo_history_service(db)
             archived = history_service.archive_batch(
                 batch,
                 status="completed",
+                notes=str(hold_reason) if hold_reason else None,
                 mark_synced=True,
             )
             if archived:
@@ -895,7 +897,7 @@ async def retry_push_to_odoo(
             return {
                 "status": "error",
                 "message": f"Failed to push MO {mo_id} to Odoo",
-                "error": result.get("error"),
+                "error": sync_failure,
             }
     
     except Exception as exc:
@@ -903,7 +905,7 @@ async def retry_push_to_odoo(
         raise
 
 
-@router.post("/admin/manual/reset-batch/{mo_id}")
+@router.post("/admin/manual/reset-batch/{mo_id:path}")
 async def reset_batch_status(
     mo_id: str,
     push_to_plc: bool = Query(default=False),
@@ -931,6 +933,7 @@ async def reset_batch_status(
         # Reset status
         batch.status_manufacturing = False  # type: ignore
         batch.status_operation = False  # type: ignore
+        batch.hold_reason = None  # type: ignore
         
         # Optionally reset actual values
         # batch.actual_weight_quantity_finished_goods = None
@@ -944,25 +947,7 @@ async def reset_batch_status(
                 plc_service = get_plc_write_service()
                 handshake = get_handshake_service()
 
-                batch_data: dict[str, Any] = {
-                    "mo_id": batch.mo_id,
-                    "consumption": float(batch.consumption) if batch.consumption is not None else 0.0,
-                    "equipment_id_batch": batch.equipment_id_batch,
-                    "finished_goods": batch.finished_goods,
-                    "status_manufacturing": False,
-                    "status_operation": False,
-                    "actual_weight_quantity_finished_goods": (
-                        float(batch.actual_weight_quantity_finished_goods)
-                        if batch.actual_weight_quantity_finished_goods is not None
-                        else 0.0
-                    ),
-                }
-
-                for letter in "abcdefghijklm":
-                    batch_data[f"silo_{letter}"] = getattr(batch, f"silo_{letter}", None)
-                    batch_data[f"consumption_silo_{letter}"] = getattr(
-                        batch, f"consumption_silo_{letter}", None
-                    )
+                batch_data = build_plc_batch_data(batch)
 
                 plc_service.write_mo_batch_to_plc(
                     batch_data,
@@ -1004,6 +989,7 @@ async def reset_batch_status(
 async def cancel_batch_manually(
     batch_no: int,
     notes: Optional[str] = None,
+    mo_id: Optional[str] = None,
     db: Session = Depends(get_db)
 ) -> Any:
     """
@@ -1021,7 +1007,7 @@ async def cancel_batch_manually(
     """
     try:
         history_service = get_mo_history_service(db)
-        result = history_service.cancel_batch(batch_no, notes)
+        result = history_service.cancel_batch(batch_no, notes, mo_id=mo_id)
         
         if result["success"]:
             logger.info(f"Batch {batch_no} cancelled successfully via API")
@@ -1113,6 +1099,7 @@ async def get_failed_to_push_batches(db: Session = Depends(get_db)) -> Any:
                 "mo_id": batch.mo_id,
                 "equipment_id": batch.equipment_id_batch,
                 "finished_goods": batch.finished_goods,
+                "hold_reason": batch.hold_reason,
                 "actual_weight": (
                     float(batch.actual_weight_quantity_finished_goods)  # type: ignore
                     if batch.actual_weight_quantity_finished_goods is not None  # type: ignore
@@ -1138,3 +1125,36 @@ async def get_failed_to_push_batches(db: Session = Depends(get_db)) -> Any:
     except Exception as exc:
         logger.exception("Error getting failed to push batches: %s", str(exc))
         raise
+
+
+@router.get("/admin/manual-weighing/unresolved")
+async def get_unresolved_manual_weighing(db: Session = Depends(get_db)) -> Any:
+    """Timbangan manual yang statusnya di Odoo tidak pasti (mis. timeout)."""
+    return {
+        "status": "success",
+        "data": [
+            {
+                "id": str(row.id),
+                "mo_id": row.mo_id,
+                "product_id": row.product_id,
+                "consumption": row.consumption,
+                "slot": row.reference_key,
+                "status": row.status,
+                "last_error": row.last_error,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            }
+            for row in get_manual_weighing_service().list_unresolved(db)
+        ],
+    }
+
+
+@router.post("/admin/manual-weighing/{record_id}/resolve")
+async def resolve_manual_weighing(
+    record_id: UUID,
+    applied: bool = Query(..., description="true = sudah tercatat di Odoo; false = belum"),
+    db: Session = Depends(get_db),
+) -> Any:
+    """Putuskan timbangan yang statusnya tidak pasti setelah operator cek MO di Odoo."""
+    if not get_manual_weighing_service().resolve(db, record_id, applied):
+        raise HTTPException(status_code=404, detail="Unresolved record not found")
+    return {"status": "success", "message": "Resolved", "applied": applied}

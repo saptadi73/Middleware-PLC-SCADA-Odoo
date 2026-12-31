@@ -132,7 +132,47 @@ def _apply_component_to_batch(batch: TableSmoBatch, component: Dict[str, Any]) -
         consumption_value = component.get("consumed")
 
     setattr(batch, component_name_field, component_name)
-    setattr(batch, consumption_field, consumption_value)
+    # Satu silo bisa muncul di beberapa baris komponen: jumlahkan, jangan timpa.
+    planned = getattr(batch, consumption_field) or 0
+    setattr(batch, consumption_field, planned + (consumption_value or 0))
+
+
+def find_batch_over_capacity(mo_data: Dict[str, Any], limit_kg: float) -> Optional[str]:
+    """Alasan MO melebihi kapasitas fisik satu batch, atau None bila aman."""
+    quantity = float(mo_data.get("quantity") or 0)
+    batch = TableSmoBatch()
+    for component in mo_data.get("components_consumption", []):
+        _apply_component_to_batch(batch, component)
+    total = sum(
+        float(getattr(batch, field) or 0)
+        for _, field in _EQUIPMENT_NUMBER_TO_FIELDS.values()
+    )
+    if max(quantity, total) > limit_kg:
+        return f"qty={quantity:g} kg, total bahan silo={total:g} kg, batas={limit_kg:g} kg"
+    return None
+
+
+def build_plc_batch_data(batch: TableSmoBatch) -> Dict[str, Any]:
+    """Payload WRITE area dari satu baris mo_batch (13 silo + tetes + FML)."""
+    data: Dict[str, Any] = {
+        "mo_id": batch.mo_id,
+        "consumption": _to_float(cast(Optional[NumericValue], batch.consumption)),
+        "equipment_id_batch": batch.equipment_id_batch,
+        "finished_goods": batch.finished_goods,
+        "status_manufacturing": bool(batch.status_manufacturing),
+        "status_operation": bool(batch.status_operation),
+        "actual_weight_quantity_finished_goods": _to_float(
+            cast(Optional[NumericValue], batch.actual_weight_quantity_finished_goods)
+        ),
+        "lq114": batch.lq114 or 114,
+        "lq115": batch.lq115 or 115,
+    }
+    for letter in "abcdefghijklm":
+        data[f"silo_{letter}"] = getattr(batch, f"silo_{letter}")
+    for name_field, consumption_field in _EQUIPMENT_NUMBER_TO_FIELDS.values():
+        data[name_field] = getattr(batch, name_field)
+        data[consumption_field] = getattr(batch, consumption_field)
+    return data
 
 
 def _upsert_batch(db: Session, mo_data: Dict[str, Any], batch_no: int) -> TableSmoBatch:
@@ -200,7 +240,16 @@ def write_mo_batch_queue_to_plc(
     db: Session,
     start_slot: int = 1,
     limit: Optional[int] = None,
+    batches: Optional[List[TableSmoBatch]] = None,
+    release: bool = True,
 ) -> int:
+    """
+    Tulis queue ke PLC dalam dua tahap: semua slot ditahan (status_read_data=1)
+    selama payload ditulis, lalu dilepas sekaligus. Bila ada yang gagal, tidak
+    satu pun slot sempat diambil PLC.
+
+    release=False: pemanggil commit DB dulu, lalu memanggil release_pending_batches().
+    """
     plc_service = get_plc_write_service()
     handshake = get_handshake_service()
     max_slots = plc_service.get_max_batch_slots()
@@ -212,12 +261,13 @@ def write_mo_batch_queue_to_plc(
     if effective_limit < 1:
         return 0
 
-    batches = (
-        db.query(TableSmoBatch)
-        .order_by(TableSmoBatch.batch_no)
-        .limit(effective_limit)
-        .all()
-    )
+    if batches is None:
+        batches = (
+            db.query(TableSmoBatch)
+            .order_by(TableSmoBatch.batch_no)
+            .limit(effective_limit)
+            .all()
+        )
 
     target_slots = list(range(start_slot, min(start_slot + len(batches), max_slots + 1)))
     for plc_slot in target_slots:
@@ -228,61 +278,37 @@ def write_mo_batch_queue_to_plc(
                 "Wait for PLC to read previous data first."
             )
 
-    written = 0
-    plc_slot = start_slot
-    written_slots: list[int] = []
-    try:
-        for batch in batches:
-            if plc_slot > max_slots:
-                break
+    handshake.hold_write_slots(target_slots)
+    queue = list(zip(target_slots, batches))
+    for plc_slot, batch in queue:
+        plc_service.write_mo_batch_to_plc(
+            build_plc_batch_data(batch),
+            batch_number=plc_slot,
+            skip_handshake_check=True,
+            hold=True,
+        )
 
-            consumption_val = cast(Optional[NumericValue], batch.consumption)
-            actual_weight_val = cast(
-                Optional[NumericValue], batch.actual_weight_quantity_finished_goods
-            )
+    if release:
+        for plc_slot, batch in queue:
+            handshake.release_write_slot(plc_slot, str(batch.mo_id))
 
-            batch_data = {
-                "mo_id": batch.mo_id,
-                "consumption": _to_float(consumption_val),
-                "equipment_id_batch": batch.equipment_id_batch,
-                "finished_goods": batch.finished_goods,
-                "status_manufacturing": bool(batch.status_manufacturing),
-                "status_operation": bool(batch.status_operation),
-                "actual_weight_quantity_finished_goods": (
-                    _to_float(actual_weight_val)
-                ),
-            }
+    return len(queue)
 
-            for letter in "abcdefghijklm":
-                batch_data[f"silo_{letter}"] = getattr(batch, f"silo_{letter}", None)
-                batch_data[f"component_silo_{letter}_name"] = getattr(
-                    batch, f"component_silo_{letter}_name", None
-                )
-                batch_data[f"consumption_silo_{letter}"] = getattr(
-                    batch, f"consumption_silo_{letter}", None
-                )
 
-            batch_data["lq114"] = getattr(batch, "lq114", None) or 114
-            batch_data["lq115"] = getattr(batch, "lq115", None) or 115
-            batch_data["component_lq_tetes_name"] = getattr(batch, "component_lq_tetes_name", None)
-            batch_data["component_lq_fml_name"] = getattr(batch, "component_lq_fml_name", None)
-            batch_data["consumption_lq_tetes"] = getattr(batch, "consumption_lq_tetes", None)
-            batch_data["consumption_lq_fml"] = getattr(batch, "consumption_lq_fml", None)
-
-            plc_service.write_mo_batch_to_plc(
-                batch_data,
-                batch_number=plc_slot,
-                skip_handshake_check=True,
-            )
-            written += 1
-            written_slots.append(plc_slot)
-            plc_slot += 1
-    finally:
-        # If any batch has been written, mark WRITE area as unread by PLC.
-        if written_slots:
-            handshake.reset_write_area_statuses(written_slots)
-
-    return written
+def release_pending_batches(db: Session) -> int:
+    """Lepaskan slot yang payload dan baris DB-nya sudah tersimpan. Aman diulang."""
+    pending = (
+        db.query(TableSmoBatch)
+        .filter(TableSmoBatch.plc_released.is_(False))
+        .order_by(TableSmoBatch.batch_no)
+        .all()
+    )
+    handshake = get_handshake_service()
+    for batch in pending:
+        handshake.release_write_slot(int(batch.batch_no), str(batch.mo_id))  # type: ignore[arg-type]
+        batch.plc_released = True  # type: ignore[assignment]
+        db.commit()
+    return len(pending)
 
 
 def move_finished_batches_to_history(db: Session) -> int:

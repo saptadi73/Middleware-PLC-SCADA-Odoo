@@ -33,6 +33,8 @@ class PLCReadService:
     MAX_REASONABLE_SILO_CONSUMPTION = 5000.0
     MAX_REASONABLE_QUANTITY = 10000000.0
     MAX_REASONABLE_WEIGHT = 10000000.0
+    # Timbangan kosong lazim terbaca sedikit negatif; nilai sampai -1 kg = 0.
+    ZERO_DRIFT_TOLERANCE_KG = 1.0
 
     def __init__(self):
         self.settings = get_settings()
@@ -139,6 +141,8 @@ class PLCReadService:
                 return 0.0
             if len(words) >= 2:
                 raw_value = (words[0] << 16) | words[1]
+                if raw_value > 2147483647:
+                    raw_value -= 4294967296
             else:
                 raw_value = words[0]
             scale = scale if scale else 1.0
@@ -166,7 +170,13 @@ class PLCReadService:
         emit_log: bool = True,
         anomaly_collector: Optional[List[str]] = None,
     ) -> Any:
-        """Normalize REAL field values for known PLC torn-read/word-order anomalies."""
+        """
+        Validasi nilai REAL. Mengembalikan None bila di luar batas wajar.
+
+        Nilai tidak pernah ditebak. Satu-satunya koreksi adalah cacat layout PLC
+        yang sudah dikenal: ID equipment tertulis di high word konsumsinya
+        (silo 110 pada semua snapshot live), sehingga nilai ada di low word.
+        """
         if len(words) < 2 or not isinstance(decoded_value, (int, float)):
             return decoded_value
 
@@ -181,49 +191,31 @@ class PLCReadService:
         field_limit = self._get_real_field_limit(field_upper)
 
         scale_value = scale if scale not in (None, 0) else 1.0
-        swapped_raw = (words[1] << 16) | words[0]
-        swapped_value = float(swapped_raw) / float(scale_value)
-        low_word_value = float(words[1] & 0xFFFF) / float(scale_value)
-        high_word_value = float(words[0] & 0xFFFF) / float(scale_value)
+        value = float(decoded_value)
+        if -self.ZERO_DRIFT_TOLERANCE_KG <= value < 0:
+            return 0.0
+        if 0 <= value <= field_limit:
+            return value
 
-        decoded_abs = abs(float(decoded_value))
-        swapped_abs = abs(swapped_value)
-
-        if decoded_abs <= field_limit:
-            return decoded_value
-
-        candidates = []
-        if swapped_abs <= field_limit:
-            candidates.append(("swapped", swapped_value))
-        if 0 <= low_word_value <= field_limit:
-            candidates.append(("low", low_word_value))
-        if 0 <= high_word_value <= field_limit:
-            candidates.append(("high", high_word_value))
-
-        if candidates:
-            selected_source, selected_value = max(candidates, key=lambda item: item[1])
+        id_match = re.search(r"(?:SILO|LQ)\s+ID\s+(\d+)", field_upper)
+        if id_match and "CONSUMPTION" in field_upper and words[0] == int(id_match.group(1)):
+            selected = float(words[1]) / float(scale_value)
             message = (
-                f"{field_name}: normalized REAL using {selected_source} "
-                f"(decoded={decoded_value}, selected={selected_value})"
+                f"{field_name}: equipment ID found in high word, using low word "
+                f"(raw={words}, selected={selected})"
             )
             if anomaly_collector is not None:
                 anomaly_collector.append(message)
             if emit_log:
-                logger.warning(
-                    "Normalized REAL field '%s' using %s candidate (decoded=%s, selected=%s)",
-                    field_name,
-                    selected_source,
-                    decoded_value,
-                    selected_value,
-                )
-            return selected_value
+                logger.warning(message)
+            return selected
 
+        message = f"{field_name}: REAL out of range (raw={words}, decoded={value}, limit={field_limit})"
         if anomaly_collector is not None:
-            anomaly_collector.append(
-                f"{field_name}: REAL out-of-range unresolved (decoded={decoded_value}, limit={field_limit})"
-            )
-
-        return decoded_value
+            anomaly_collector.append(message)
+        if emit_log:
+            logger.warning(message)
+        return None
 
     def _get_real_field_limit(self, field_upper: str) -> float:
         if "CONSUMPTION" in field_upper and ("SILO ID" in field_upper or "LQ ID" in field_upper):
@@ -292,6 +284,11 @@ class PLCReadService:
         """Extract MO ID pattern from potentially garbled PLC ASCII text."""
         if not isinstance(raw_text, str):
             return ""
+
+        # Field yang bersih: pakai apa adanya (kode gudang Odoo 1-5 karakter).
+        exact = re.fullmatch(r"[A-Z0-9]{1,5}/MO/\d{4,8}", raw_text.strip().upper())
+        if exact:
+            return exact.group(0)
 
         cleaned = raw_text.upper()
         cleaned = re.sub(r"[^A-Z0-9/]+", "", cleaned)
@@ -795,6 +792,11 @@ class PLCReadService:
                 "strict_valid": strict_valid,
                 "anomaly_count": len(anomalies),
             },
+            "invalid_fields": [
+                name
+                for name, value in all_fields.items()
+                if value is None and ("Consumption" in name or name == "weight_finished_good")
+            ],
             "silos": {},
             "status": {
                 "manufacturing": all_fields.get("status manufaturing", False),

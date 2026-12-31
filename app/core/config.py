@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     cors_allow_headers: str = Field(default="*", validation_alias="CORS_ALLOW_HEADERS")
     cors_allow_credentials: bool = Field(default=True, validation_alias="CORS_ALLOW_CREDENTIALS")
 
+    # Wajib untuk semua endpoint yang mengubah data dan untuk membaca log.
+    middleware_api_key: str = Field(default="", validation_alias="MIDDLEWARE_API_KEY")
+
     database_url: str = Field(..., validation_alias="DATABASE_URL")
 
     # PLC Connection Settings
@@ -92,7 +95,8 @@ class Settings(BaseSettings):
         validation_alias="MANUAL_WEIGHING_REFERENCE_KEY",
     )
 
-    # Batch capacity sanity warning thresholds (kg)
+    # Kapasitas fisik satu batch (kg). MO yang target atau total bahannya melebihi
+    # EXPECTED_BATCH_MAX_KG + BATCH_WEIGHT_WARN_MARGIN_KG tidak dikirim ke PLC.
     expected_batch_max_kg: float = Field(default=1000.0, validation_alias="EXPECTED_BATCH_MAX_KG")
     batch_weight_warn_margin_kg: float = Field(default=50.0, validation_alias="BATCH_WEIGHT_WARN_MARGIN_KG")
 

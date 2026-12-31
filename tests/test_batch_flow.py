@@ -1,0 +1,173 @@
+import asyncio
+
+import pytest
+
+from app.core.scheduler import (
+    auto_sync_mo_task,
+    plc_read_sync_task,
+    process_completed_batches_task,
+)
+from app.models.tablesmo_batch import TableSmoBatch
+from app.models.tablesmo_history import TableSmoHistory
+from conftest import make_mo
+
+
+def send():
+    asyncio.run(auto_sync_mo_task())
+
+
+def read():
+    asyncio.run(plc_read_sync_task())
+
+
+def finish():
+    asyncio.run(process_completed_batches_task())
+
+
+def rows(db, model=TableSmoBatch):
+    db.expire_all()
+    return db.query(model).order_by(model.batch_no).all()
+
+
+def test_full_cycle(plc, odoo, db):
+    odoo.mos = [make_mo(1), make_mo(2)]
+    send()
+    assert plc.runnable_slots() == [1, 2]
+    plc.run_batch(1)
+    plc.put(6072, 1)
+    plc.put(6074, 1, 34464)  # 1000.00 kg
+    read()
+    finish()
+    sent = odoo.sent("update-with-consumptions")
+    assert len(sent) == 1
+    assert (sent[0]["silo101"], sent[0]["lq114"], sent[0]["quantity"]) == (600, 40, 1000)
+    assert [b.mo_id for b in rows(db)] == ["WH/MO/00002"]
+    assert [h.status for h in rows(db, TableSmoHistory)] == ["completed"]
+
+
+def test_failed_write_releases_nothing_and_recovers(plc, odoo, db):
+    odoo.mos = [make_mo(n) for n in range(1, 11)]
+    plc.fail_writes.add(7428)  # konsumsi silo 101 pada slot 5
+    with pytest.raises(RuntimeError):
+        send()
+    assert plc.runnable_slots() == []
+    assert rows(db) == []
+    plc.fail_writes.clear()
+    send()
+    assert plc.runnable_slots() == list(range(1, 11))
+
+
+def test_interrupted_release_continues_without_resending(plc, odoo, db, monkeypatch):
+    from app.services.plc_handshake_service import get_handshake_service
+
+    handshake = get_handshake_service()
+    original = handshake.release_write_slot
+
+    def flaky(slot, mo_id):
+        if slot == 2:
+            raise RuntimeError("PLC timeout")
+        original(slot, mo_id)
+
+    odoo.mos = [make_mo(1), make_mo(2)]
+    monkeypatch.setattr(handshake, "release_write_slot", flaky)
+    with pytest.raises(RuntimeError):
+        send()
+    assert plc.runnable_slots() == [1]
+    assert [b.plc_released for b in rows(db)] == [True, False]
+    monkeypatch.undo()
+    plc.run_batch(1)
+    read()
+    assert plc.runnable_slots() == [2]  # slot 1 tidak dilepas dua kali
+
+
+def test_failed_batch_is_cancelled_and_archived(plc, odoo, db):
+    odoo.mos = [make_mo(1)]
+    send()
+    plc.run_batch(1)
+    plc.put(6073, 1)
+    read()
+    assert rows(db) == []
+    assert [h.status for h in rows(db, TableSmoHistory)] == ["cancelled"]
+
+
+@pytest.mark.parametrize("status_address", [6072, 6073])
+def test_batch_rejected_by_odoo_does_not_block_new_mo(plc, odoo, db, status_address):
+    rejected = {"result": {"status": "error", "message": "MO in state done"}}
+    odoo.replies = {"update-with-consumptions": rejected, "/cancel": rejected}
+    odoo.mos = [make_mo(1)]
+    send()
+    plc.run_batch(1)
+    plc.put(status_address, 1)
+    read()
+    finish()
+    assert len(rows(db)) == 1
+    odoo.mos = [make_mo(1), make_mo(2)]
+    send()
+    assert sorted(b.mo_id for b in rows(db)) == ["WH/MO/00001", "WH/MO/00002"]
+    assert plc.runnable_slots() == [1]
+    # Setelah Odoo pulih, batch lama terkirim walau slotnya sudah dipakai MO baru.
+    odoo.replies = {}
+    finish()
+    assert [b.mo_id for b in rows(db)] == ["WH/MO/00002"]
+
+
+def test_active_batch_blocks_new_mo(plc, odoo, db):
+    odoo.mos = [make_mo(1)]
+    send()
+    odoo.mos = [make_mo(2)]
+    send()
+    assert [b.mo_id for b in rows(db)] == ["WH/MO/00001"]
+
+
+def test_produced_mo_is_not_sent_twice(plc, odoo, db):
+    odoo.mos = [make_mo(1)]
+    send()
+    plc.run_batch(1)
+    plc.put(6072, 1)
+    read()
+    finish()
+    send()
+    assert rows(db) == []
+
+
+def test_over_capacity_mo_is_skipped(plc, odoo, db):
+    odoo.mos = [make_mo(1, quantity=2000), make_mo(2, silo101=1200), make_mo(3)]
+    send()
+    assert [b.mo_id for b in rows(db)] == ["WH/MO/00003"]
+
+
+def test_same_silo_components_are_summed(plc, odoo, db):
+    mo = make_mo(1, silo101=300)
+    mo["components_consumption"].append(dict(mo["components_consumption"][0], to_consume=50))
+    odoo.mos = [mo]
+    send()
+    assert rows(db)[0].consumption_silo_a == 350
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"error": {"code": 100, "message": "Odoo Session Expired"}},
+        {"result": {"status": "error", "message": "outside your effective access"}},
+    ],
+)
+def test_odoo_error_is_not_reported_as_empty(odoo, reply):
+    odoo.replies = {"mo-list-detailed": reply}
+    with pytest.raises(RuntimeError, match="Odoo rejected"):
+        send()
+
+
+def test_invalid_value_holds_batch(plc, odoo, db):
+    odoo.mos = [make_mo(1)]
+    send()
+    plc.run_batch(1)
+    plc.put(6028, 0x000A, 0)  # 6553.60 kg
+    plc.put(6072, 1)
+    read()
+    finish()
+    batch = rows(db)[0]
+    assert "SILO ID 101" in batch.hold_reason
+    assert odoo.sent("update-with-consumptions") == []
+    odoo.mos = [make_mo(2)]
+    send()
+    assert len(rows(db)) == 2

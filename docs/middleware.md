@@ -213,7 +213,9 @@ alembic current
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
 # Production mode
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
+# WAJIB 1 worker: tiap worker menjalankan scheduler sendiri, sehingga lebih
+# dari 1 worker bisa mengirim MO ke PLC lebih dari sekali.
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
 Server will start at: `http://127.0.0.1:8000`
@@ -1228,7 +1230,7 @@ RuntimeError: Cannot connect to Odoo at http://localhost:8070: ...
          │
          ▼
 ┌──────────────────┐
-│   Uvicorn        │  (Multiple workers)
+│   Uvicorn        │  (1 worker)
 │   Port 8000      │
 └────────┬─────────┘
          │
@@ -1289,7 +1291,7 @@ Environment="PATH=/opt/fastapi-scada-odoo/venv/bin"
 ExecStart=/opt/fastapi-scada-odoo/venv/bin/uvicorn app.main:app \
     --host 0.0.0.0 \
     --port 8000 \
-    --workers 4 \
+    --workers 1 \
     --log-level warning
 Restart=always
 RestartSec=10
@@ -1437,3 +1439,36 @@ For issues, questions, or contributions:
 **Version:** 1.0.0  
 **Last Updated:** February 12, 2026  
 **Maintained by:** Development Team
+
+---
+
+## Keamanan Data Produksi (2026-12-31)
+
+### API key
+
+Semua permintaan yang mengubah data, dan pembacaan `/api/logs`, wajib membawa header
+`X-API-Key` yang nilainya sama dengan `MIDDLEWARE_API_KEY` di `.env`. Bila variabel ini
+kosong, permintaan tersebut ditolak dengan 503. Dashboard meminta key saat pertama kali
+dibutuhkan dan menyimpannya hanya selama tab terbuka.
+
+### Urutan deploy
+
+1. Upgrade modul Odoo `grt_scada` dan `grt_scada_business_category`.
+2. Isi `MIDDLEWARE_API_KEY` dan periksa `EXPECTED_BATCH_MAX_KG` di `.env`.
+3. Hentikan middleware, jalankan `alembic upgrade head`, ubah service ke `--workers 1`, lalu jalankan lagi.
+4. Pasang build frontend yang baru.
+
+### Penanganan oleh operator
+
+| Kondisi | Arti | Tindakan |
+|---|---|---|
+| `hold_reason` terisi di `mo_batch` | Batch selesai, tetapi ada angka PLC yang tidak wajar. Belum dikirim ke Odoo. | Cek angka di PLC. Untuk tetap mengirim tanpa angka itu: `POST /api/admin/manual/retry-push-odoo/{mo_id}?confirm_incomplete=true`, lalu lengkapi angkanya di Odoo. |
+| Ada data di `GET /api/admin/manual-weighing/unresolved` | Koneksi putus saat mengirim timbangan manual, sehingga tidak pasti apakah Odoo sudah mencatatnya. | Cek konsumsi MO di Odoo, lalu `POST /api/admin/manual-weighing/{id}/resolve?applied=true` bila sudah tercatat, atau `applied=false` agar dikirim ulang. |
+| Log menyebut MO melebihi kapasitas | Qty atau total bahan melebihi `EXPECTED_BATCH_MAX_KG` + `BATCH_WEIGHT_WARN_MARGIN_KG`. MO tidak dikirim. | Pecah MO di Odoo, atau ubah batas bila kapasitas mixer memang lebih besar. |
+
+MO tidak ditandai Done secara otomatis. User memeriksa dan menyelesaikannya di Odoo.
+
+### Menjalankan tes
+
+`pip install -r requirements-dev.txt`, lalu `pytest`. Tes di `tests/` memakai PLC, Odoo, dan
+database tiruan. Jangan jalankan skrip `test_*.py` di folder utama: skrip itu memakai `.env`.

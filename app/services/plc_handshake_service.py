@@ -750,6 +750,26 @@ class PLCHandshakeService:
             logger.error(f"Error resetting WRITE area status: {exc}", exc_info=True)
             return False
 
+    def hold_write_slots(self, batch_numbers: list[int]) -> None:
+        """Set status_read_data=1 agar PLC tidak mengambil slot yang sedang ditulis."""
+        for batch_no in batch_numbers:
+            self._write_status_flag(self._get_write_status_address(batch_no), 1)
+
+    def release_write_slot(self, batch_no: int, mo_id: str) -> None:
+        """
+        Lepaskan slot ke PLC (status_read_data=0) setelah queue tersimpan di DB.
+
+        Raises RuntimeError bila slot berisi MO lain atau PLC tidak merespons.
+        """
+        address, word_count = self._write_mo_field_by_batch[batch_no]
+        slot_mo = self._decode_ascii_words(self._read_words(address, word_count))
+        if slot_mo != str(mo_id)[:16]:
+            raise RuntimeError(
+                f"WRITE slot {batch_no} berisi MO {slot_mo!r}, seharusnya {mo_id!r}"
+            )
+        self._write_status_flag(self._get_write_status_address(batch_no), 0)
+        logger.info("Released WRITE slot %s (MO: %s) to PLC", batch_no, mo_id)
+
     def reset_write_area_statuses(self, batch_numbers: list[int]) -> list[int]:
         """
         Reset multiple WRITE slot status flags to 0.

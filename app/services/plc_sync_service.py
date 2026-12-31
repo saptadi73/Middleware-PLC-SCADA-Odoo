@@ -206,6 +206,15 @@ class PLCSyncService:
         )
         return bool(normalized) if normalized is not None else False
 
+    def _read_batch(self, plc_batch_no: int) -> Dict[str, Any]:
+        """Baca satu batch; ulangi bila batch selesai tetapi ada nilai tidak valid."""
+        plc_data = self.plc_read_service.read_batch_data(batch_no=plc_batch_no)
+        for _ in range(2):
+            if not plc_data.get("invalid_fields") or not self._is_completed_in_read_payload(plc_data):
+                break
+            plc_data = self.plc_read_service.read_batch_data(batch_no=plc_batch_no)
+        return plc_data
+
     async def sync_from_plc(self) -> Dict[str, Any]:
         """
         Read data from all PLC READ batches (01..10) and update mo_batch if values changed.
@@ -225,7 +234,7 @@ class PLCSyncService:
             with SessionLocal() as session:
                 for plc_batch_no in range(1, 11):
                     try:
-                        plc_data = self.plc_read_service.read_batch_data(batch_no=plc_batch_no)
+                        plc_data = self._read_batch(plc_batch_no)
                     except Exception as exc:
                         failed_batches.append(
                             {
@@ -405,7 +414,7 @@ class PLCSyncService:
             with SessionLocal() as session:
                 for plc_batch_no in range(1, 11):
                     try:
-                        plc_data = self.plc_read_service.read_batch_data(batch_no=plc_batch_no)
+                        plc_data = self._read_batch(plc_batch_no)
                     except Exception as exc:
                         failed_batches.append(
                             {
@@ -490,6 +499,33 @@ class PLCSyncService:
                 "error": str(e),
                 "mo_id": None,
             }
+
+    async def cancel_failed_batch(self, session: Session, batch: TableSmoBatch) -> bool:
+        """
+        Cancel MO gagal (status_operation=1) di Odoo lalu arsipkan sebagai 'cancelled'.
+
+        Aman diulang: odoo_cancelled mencegah cancel kedua bila hanya arsip yang gagal.
+        Returns True bila batch sudah diarsipkan (dan dihapus dari mo_batch).
+        """
+        batch_no, mo_id = batch.batch_no, str(batch.mo_id)
+        logger.warning(
+            "BATCH FAILURE: status_operation=1 for batch #%s (MO: %s). Cancelling...",
+            batch_no,
+            mo_id,
+        )
+        if not batch.odoo_cancelled:
+            result = await self.consumption_service.cancel_mo(mo_id)
+            if not result.get("success"):
+                logger.error("Failed to cancel MO %s in Odoo: %s", mo_id, result.get("error"))
+                return False
+            batch.odoo_cancelled = True  # type: ignore
+            session.commit()
+
+        return get_mo_history_service(session).archive_batch(
+            batch,
+            status="cancelled",
+            notes="Auto-cancelled: status_operation=1 (failed) detected from PLC",
+        )
 
     async def _update_batch_if_changed(
         self, session: Session, batch: TableSmoBatch, plc_data: Dict[str, Any]
@@ -685,6 +721,17 @@ class PLCSyncService:
                 if current_status != status_bool:
                     batch.status_manufacturing = status_bool  # type: ignore
                     changed = True
+                    if status_bool and plc_data.get("invalid_fields"):
+                        batch.hold_reason = (  # type: ignore
+                            "Nilai PLC tidak valid: "
+                            + ", ".join(plc_data["invalid_fields"])
+                        )
+                        logger.error(
+                            "Batch #%s (MO: %s) selesai tetapi ditahan. %s",
+                            batch.batch_no,
+                            batch.mo_id,
+                            batch.hold_reason,
+                        )
                     logger.debug(
                         f"Updated status_manufacturing: "
                         f"{current_status} -> {status_bool}"
@@ -710,136 +757,10 @@ class PLCSyncService:
                 batch.batch_no,
             )
             
-            # AUTO-CANCEL LOGIC: Detect status_operation=1 (failed state)
-            # Support idempotent retry with odoo_cancelled flag
-            # Triggers when:
-            # 1. status_operation=True (failed) AND status_manufacturing=False (not completed)
-            # This covers both: new failures and retry scenarios for archive
-            odoo_cancelled_flag: bool = getattr(batch, 'odoo_cancelled', False)  # type: ignore
-            status_manufacturing: bool = getattr(batch, 'status_manufacturing', False)  # type: ignore
-            
-            if status_bool and not status_manufacturing:
-                # Failed batch detected (not completed normally)
-                mo_id_val = batch.mo_id
-                mo_id = str(mo_id_val) if mo_id_val is not None else "Unknown"
-                batch_no: int = batch.batch_no  # type: ignore
-                
-                logger.warning(
-                    f"⚠️ BATCH FAILURE DETECTED: status_operation=1 for "
-                    f"batch #{batch_no} (MO: {mo_id}). Initiating auto-cancel "
-                    f"(odoo_cancelled={odoo_cancelled_flag})..."
-                )
-                
-                try:
-                    # Step 1: Cancel MO in Odoo (skip if already cancelled)
-                    if not odoo_cancelled_flag:
-                        logger.debug(
-                            f"🔍 DEBUG: About to call cancel_mo for mo_id={mo_id}, batch_no={batch_no}"
-                        )
-                        cancel_result = await self.consumption_service.cancel_mo(mo_id)
-                        logger.debug(
-                            f"🔍 DEBUG: Raw cancel_result type={type(cancel_result)}, value={cancel_result}"
-                        )
-                        logger.debug(
-                            "Auto-cancel Odoo result: %s for mo_id=%s batch_no=%s",
-                            cancel_result,
-                            mo_id,
-                            batch_no,
-                        )
-                        
-                        # Debug: Check what keys are in cancel_result
-                        if isinstance(cancel_result, dict):
-                            logger.debug(
-                                f"🔍 DEBUG: cancel_result.keys() = {cancel_result.keys()}"
-                            )
-                            logger.debug(
-                                f"🔍 DEBUG: cancel_result.get('success') = {cancel_result.get('success')}"
-                            )
-                        
-                        if cancel_result.get("success"):
-                            logger.info(
-                                f"✓ Odoo cancellation successful for batch #{batch_no} (MO: {mo_id})"
-                            )
-                            # Set odoo_cancelled flag to prevent re-cancel on retry
-                            batch.odoo_cancelled = True  # type: ignore
-                            session.commit()
-                            logger.debug(
-                                f"🔍 DEBUG: Set odoo_cancelled=True for batch_no={batch_no}"
-                            )
-                        else:
-                            logger.warning(
-                                f"🔍 DEBUG: cancel_result.get('success') returned False/None, "
-                                f"skipping archive step for batch_no={batch_no}"
-                            )
-                            logger.error(
-                                f"✗ Failed to cancel MO {mo_id} in Odoo: "
-                                f"{cancel_result.get('error')}"
-                            )
-                            # Don't continue to archive if Odoo cancel failed
-                            # Continue to update status_operation to mark the failure
-                            batch.status_operation = status_bool  # type: ignore
-                            changed = True
-                            return (changed, guard_skipped_values)
-                    else:
-                        logger.info(
-                            f"⏩ Odoo cancel already completed for batch #{batch_no} (MO: {mo_id}), "
-                            f"proceeding directly to archive retry..."
-                        )
-                    
-                    # Step 2: Archive to history with status='cancelled'
-                    # This step executes if:
-                    # - Odoo cancel just succeeded above, OR
-                    # - odoo_cancelled flag was already True (retry scenario)
-                    logger.debug(
-                        f"🔍 DEBUG: About to call cancel_batch on history_service for batch_no={batch_no}"
-                    )
-                    history_service = get_mo_history_service(session)
-                    logger.debug(
-                        f"🔍 DEBUG: history_service instance = {history_service}"
-                    )
-                    archive_result = history_service.cancel_batch(
-                        batch_no=batch_no,
-                        notes=f"Auto-cancelled: status_operation=1 (failed) detected from PLC"
-                    )
-                    logger.debug(
-                        f"🔍 DEBUG: Raw archive_result type={type(archive_result)}, value={archive_result}"
-                    )
-                    logger.debug(
-                        "Auto-cancel archive result: %s for mo_id=%s batch_no=%s",
-                        archive_result,
-                        mo_id,
-                        batch_no,
-                    )
-                    
-                    # Debug: Check what keys are in archive_result
-                    if isinstance(archive_result, dict):
-                        logger.debug(
-                            f"🔍 DEBUG: archive_result.keys() = {archive_result.keys()}"
-                        )
-                        logger.debug(
-                            f"🔍 DEBUG: archive_result.get('success') = {archive_result.get('success')}"
-                        )
-                    
-                    if archive_result.get("success"):
-                        logger.info(
-                            f"✓✓ Batch #{batch_no} (MO: {mo_id}) cancelled and archived to history"
-                        )
-                        # Return immediately - batch is now archived and deleted
-                        # No need to update status_operation field
-                        return (False, guard_skipped_values)  # No changes to mo_batch (already deleted)
-                    else:
-                        logger.error(
-                            f"✗ Failed to archive cancelled batch #{batch_no}: "
-                            f"{archive_result.get('message')}. Will retry on next PLC read."
-                        )
-                        # Keep odoo_cancelled=True, will retry archive next iteration
-                
-                except Exception as cancel_error:
-                    logger.error(
-                        f"✗ Exception during auto-cancel for batch #{batch_no}: {cancel_error}",
-                        exc_info=True
-                    )
-                    # Continue to update status_operation to mark the failure
+            # Batch gagal dan tidak selesai: cancel di Odoo + arsipkan.
+            if status_bool and not batch.status_manufacturing:
+                if await self.cancel_failed_batch(session, batch):
+                    return (False, guard_skipped_values)
             
             # Update status_operation field (if batch still exists)
             if current_status_op != status_bool:

@@ -10,6 +10,17 @@ from app.models.tablesmo_history import TableSmoHistory
 logger = logging.getLogger(__name__)
 
 
+CONSUMPTION_COLUMNS = [
+    f"{prefix}_{tag}"
+    for prefix in ("consumption", "actual_consumption")
+    for tag in [f"silo_{letter}" for letter in "abcdefghijklm"] + ["lq_tetes", "lq_fml"]
+]
+
+
+def _consumption_values(row: Any) -> dict[str, Any]:
+    return {name: getattr(row, name) for name in CONSUMPTION_COLUMNS}
+
+
 class TableViewService:
     """Service untuk menampilkan data tabel mo_batch dan mo_histories."""
 
@@ -36,6 +47,8 @@ class TableViewService:
                 row.last_read_from_plc.isoformat() if row.last_read_from_plc is not None else None
             ),
             "update_odoo": bool(row.update_odoo),
+            "hold_reason": row.hold_reason,
+            **_consumption_values(row),
         }
 
     @staticmethod
@@ -59,6 +72,7 @@ class TableViewService:
             ),
             "status": row.status,
             "notes": row.notes,
+            **_consumption_values(row),
         }
 
     def get_mo_batch_table(self) -> dict[str, Any]:
@@ -69,10 +83,9 @@ class TableViewService:
 
         logger.info("Retrieved %s row(s) from mo_batch", len(rows))
 
-        return {
-            "total": len(rows),
-            "items": [self._serialize_mo_batch(row) for row in rows],
-        }
+        items = [self._serialize_mo_batch(row) for row in rows]
+        # "rows" adalah nama yang dibaca halaman Middleware di frontend.
+        return {"total": len(items), "items": items, "rows": items}
 
     def get_mo_histories_table(
         self,
@@ -116,13 +129,15 @@ class TableViewService:
             mo_id,
         )
 
-        return {
+        items = [self._serialize_mo_history(row) for row in rows]
+        pagination = {
             "total": total,
             "limit": limit,
             "offset": offset,
-            "has_next": (offset + len(rows)) < total,
-            "items": [self._serialize_mo_history(row) for row in rows],
+            "has_next": (offset + len(items)) < total,
         }
+        # "rows" + "pagination" adalah bentuk yang dibaca frontend.
+        return {**pagination, "items": items, "rows": items, "pagination": pagination}
 
 
 def get_table_view_service(db: Session) -> TableViewService:

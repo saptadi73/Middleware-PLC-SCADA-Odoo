@@ -212,6 +212,7 @@ class MOHistoryService:
         self,
         batch_no: int,
         notes: Optional[str] = None,
+        mo_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Cancel a batch dan pindahkan ke history dengan status 'cancelled'.
@@ -222,6 +223,7 @@ class MOHistoryService:
         Args:
             batch_no: Nomor batch yang akan di-cancel
             notes: Alasan cancellation (optional)
+            mo_id: Wajib bila satu nomor slot dipakai batch lama dan batch baru
 
         Returns:
             Dict dengan info hasil cancellation
@@ -231,8 +233,18 @@ class MOHistoryService:
             stmt = select(TableSmoBatch).where(
                 TableSmoBatch.batch_no == batch_no
             )
-            result = self.db.execute(stmt)
-            batch = result.scalar_one_or_none()
+            if mo_id:
+                stmt = stmt.where(TableSmoBatch.mo_id == mo_id)
+            matches = self.db.execute(stmt).scalars().all()
+            if len(matches) > 1:
+                return {
+                    "success": False,
+                    "message": (
+                        f"Batch {batch_no} has several MOs "
+                        f"({', '.join(str(b.mo_id) for b in matches)}); specify mo_id"
+                    ),
+                }
+            batch = matches[0] if matches else None
 
             if not batch:
                 logger.warning(f"Batch {batch_no} not found in mo_batch")
@@ -377,9 +389,8 @@ class MOHistoryService:
         try:
             stmt = select(TableSmoHistory).where(
                 TableSmoHistory.mo_id == mo_id
-            )
-            result = self.db.execute(stmt)
-            history = result.scalar_one_or_none()
+            ).order_by(TableSmoHistory.last_read_from_plc.desc().nullslast())
+            history = self.db.execute(stmt).scalars().first()
 
             return history
 

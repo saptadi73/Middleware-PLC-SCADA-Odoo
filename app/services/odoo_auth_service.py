@@ -4,6 +4,7 @@ from typing import Any, Dict
 import httpx
 
 from app.core.config import get_settings
+from app.services.odoo_response import unwrap_odoo_response
 
 logger = logging.getLogger(__name__)
 
@@ -88,8 +89,14 @@ async def fetch_mo_list_detailed(limit: int = 10, offset: int = 0) -> Dict[str, 
         try:
             response = await client.post(mo_list_url, json=mo_list_payload)
             response.raise_for_status()
-            return response.json()
+            data = response.json()
         except httpx.ConnectError as exc:
             msg = f"Cannot connect to Odoo at {base_url}: {exc}"
             logger.error(msg)
             raise RuntimeError(msg) from exc
+
+    # Jangan samakan error Odoo dengan "tidak ada MO".
+    result = unwrap_odoo_response(data)
+    if result.get("status") == "error":
+        raise RuntimeError(f"Odoo rejected MO list request: {result.get('message')}")
+    return {"result": result}

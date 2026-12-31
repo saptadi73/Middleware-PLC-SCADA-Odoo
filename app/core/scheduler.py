@@ -14,25 +14,33 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator, List, cast
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from sqlalchemy import create_engine, desc, text, select
+from sqlalchemy import desc, text, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.services.mo_batch_service import (
     WriteBatchQueueNotReadyError,
+    find_batch_over_capacity,
+    release_pending_batches,
     sync_mo_list_to_db,
+    write_mo_batch_queue_to_plc,
 )
 from app.services.odoo_auth_service import fetch_mo_list_detailed
 from app.services.plc_sync_service import get_plc_sync_service
 from app.services.mo_history_service import get_mo_history_service
-from app.services.odoo_consumption_service import get_consumption_service
+from app.services.odoo_consumption_service import (
+    build_odoo_batch_payload,
+    get_consumption_service,
+    get_sync_failure,
+)
 from app.services.plc_equipment_failure_service import get_equipment_failure_service
 from app.services.plc_manual_weighing_service import get_manual_weighing_service
 from app.services.equipment_failure_db_service import EquipmentFailureDbService
 from app.services.equipment_failure_service import EquipmentFailureService
 from app.models.system_log import SystemLog
 from app.models.tablesmo_batch import TableSmoBatch
+from app.models.tablesmo_history import TableSmoHistory
 
 logger = logging.getLogger(__name__)
 
@@ -45,125 +53,131 @@ async def get_equipment_failure_api_service(db: "Session") -> EquipmentFailureSe
     return EquipmentFailureService(db=db)
 
 
+# Trigger manual dari API dan jadwal scheduler tidak boleh berjalan bersamaan.
+_task1_lock = asyncio.Lock()
+_MAX_ODOO_PAGES = 10
+
+
+async def _fetch_new_mos(db: Session, wanted: int) -> list[dict[str, Any]]:
+    """Ambil MO dari Odoo yang belum pernah diproduksi dan muat dalam satu batch."""
+    settings = get_settings()
+    limit_kg = settings.expected_batch_max_kg + settings.batch_weight_warn_margin_kg
+    queued = set(db.execute(select(TableSmoBatch.mo_id)).scalars())
+    selected: list[dict[str, Any]] = []
+
+    for page in range(_MAX_ODOO_PAGES):
+        payload = await fetch_mo_list_detailed(limit=wanted, offset=page * wanted)
+        rows = payload["result"].get("data") or []
+        names = [mo.get("mo_id") for mo in rows]
+        produced = set(
+            db.execute(
+                select(TableSmoHistory.mo_id).where(
+                    TableSmoHistory.mo_id.in_(names),
+                    TableSmoHistory.status == "completed",
+                )
+            ).scalars()
+        )
+        for mo in rows:
+            mo_id = mo.get("mo_id")
+            if not mo_id or mo_id in queued:
+                continue
+            if mo_id in produced:
+                logger.warning(
+                    "[TASK 1] MO %s sudah pernah selesai diproduksi tetapi masih "
+                    "'confirmed' di Odoo. Tidak dikirim lagi ke PLC.",
+                    mo_id,
+                )
+                continue
+            over_capacity = find_batch_over_capacity(mo, limit_kg)
+            if over_capacity:
+                logger.error(
+                    "[TASK 1] MO %s TIDAK dikirim ke PLC: melebihi kapasitas batch (%s). "
+                    "Pecah MO di Odoo atau sesuaikan EXPECTED_BATCH_MAX_KG.",
+                    mo_id,
+                    over_capacity,
+                )
+                continue
+            queued.add(mo_id)
+            selected.append(mo)
+            if len(selected) == wanted:
+                return selected
+        if len(rows) < wanted:
+            break
+    return selected
+
+
 async def auto_sync_mo_task():
     """
-    Task 1: Sync MO dari Odoo ke PLC dan mo_batch.
-    Logic:
-    1. Cek apakah table mo_batch kosong
-    2. Jika kosong: fetch batches from Odoo, sync ke database
-    3. WRITE batch data ke PLC memory (PLC akan execute batch ini)
-    4. Jika ada data: skip (tunggu PLC selesai proses batch saat ini)
-    
-    Note: Cancelled batches already removed from mo_batch (moved to mo_histories),
-    so they won't be counted in the empty check.
+    Task 1: Ambil MO dari Odoo, simpan ke mo_batch, lalu kirim ke PLC.
+
+    MO baru diambil bila tidak ada batch yang masih dikerjakan PLC. Batch yang
+    sudah selesai/gagal di PLC tetapi belum tersinkron ke Odoo tidak menahan queue.
+
+    Urutan aman: tulis payload (slot ditahan) -> commit DB -> lepas slot ke PLC.
+    Error dicatat ke log dan dilempar lagi agar trigger manual tidak melapor sukses.
     """
     settings = get_settings()
-    
-    try:
-        logger.info("\n" + "="*80)
+
+    async with _task1_lock:
         logger.info("[TASK 1] Auto-sync MO task running at: %s", datetime.now())
-        logger.info("="*80)
-        
-        # 1. Cek apakah table mo_batch kosong
-        logger.debug("[TASK 1-DEBUG-1] Checking mo_batch table count...")
-        engine = create_engine(settings.database_url)
-        try:
-            with engine.connect() as conn:
-                result = conn.execute(text("SELECT COUNT(*) FROM mo_batch"))
-                count = result.scalar() or 0
-        finally:
-            engine.dispose()  # Important: cleanup connection pool
-        
-        logger.debug(f"[TASK 1-DEBUG-2] mo_batch record count: {count}")
-        
-        if count > 0:
-            logger.info(
-                f"[TASK 1] ? Table mo_batch has {count} records. "
-                "Skipping sync - waiting for PLC to complete all batches."
-            )
-            return
-        
-        logger.info("[TASK 1] ? Table mo_batch is empty. Fetching new batches from Odoo...")
-        odoo_fetch_limit = settings.sync_batch_limit
-        logger.debug(f"[TASK 1-DEBUG-3] Odoo fetch params: limit={odoo_fetch_limit}, offset=0")
-        
-        # 2. Fetch dari Odoo
-        payload = await fetch_mo_list_detailed(
-            limit=odoo_fetch_limit,
-            offset=0
-        )
-        
-        logger.debug(f"[TASK 1-DEBUG-4] Odoo response: {payload}")
-        
-        result = payload.get("result", {})
-        mo_list = result.get("data", [])
-        
-        logger.debug(f"[TASK 1-DEBUG-5] Extracted mo_list count: {len(mo_list)}")
-        
-        if not mo_list:
-            logger.info("[TASK 1] No batches found in Odoo")
-            return
-        
-        logger.info(f"[TASK 1] Found {len(mo_list)} MO(s) from Odoo")
-        for idx, mo in enumerate(mo_list, 1):
-            logger.debug(f"[TASK 1-DEBUG-6.{idx}] MO data: mo_id={mo.get('id')}, name={mo.get('name')}")
-        
-        from app.services.plc_write_service import get_plc_write_service
-
-        max_plc_slots = get_plc_write_service().get_max_batch_slots()
-        if len(mo_list) > max_plc_slots:
-            logger.warning(
-                "[TASK 1] Odoo returned %s MO(s), but PLC supports max %s slots. "
-                "Only first %s MO(s) will be processed this cycle.",
-                len(mo_list),
-                max_plc_slots,
-                max_plc_slots,
-            )
-            mo_list = mo_list[:max_plc_slots]
-
-        # 3. Sync ke database (deferred commit)
-        logger.debug("[TASK 1-DEBUG-7] Syncing to mo_batch database...")
         db = SessionLocal()
         try:
-            synced = sync_mo_list_to_db(db, mo_list, commit=False)
-            logger.info(
-                f"[TASK 1] ? Database stage completed (not committed yet): {synced} MO batches"
-            )
-            logger.debug("[TASK 1-DEBUG-8] Database stage successful")
-            
-            # 4. WRITE batch data ke PLC memory
-            logger.debug("[TASK 1-DEBUG-9] Starting PLC write operation...")
-            from app.services.mo_batch_service import write_mo_batch_queue_to_plc
-            
-            written = write_mo_batch_queue_to_plc(db, start_slot=1, limit=synced)
-            logger.info(f"[TASK 1] ? PLC write completed: {written} batches written to PLC")
-            logger.debug(f"[TASK 1-DEBUG-10] Batches written count: {written}")
-            if written != synced:
-                raise RuntimeError(
-                    f"Partial PLC write detected (staged={synced}, written={written}). "
-                    "Rolling back DB stage to avoid queue inconsistency."
-                )
+            released = release_pending_batches(db)
+            if released:
+                logger.warning("[TASK 1] Released %s slot(s) left from previous cycle", released)
 
-            db.commit()
-            logger.info(
-                f"[TASK 1] ? Auto-sync committed successfully: staged={synced}, written={written}"
+            in_production = db.execute(
+                select(TableSmoBatch.mo_id).where(
+                    TableSmoBatch.status_manufacturing.is_(False),
+                    TableSmoBatch.status_operation.is_(False),
+                )
+            ).scalars().all()
+            if in_production:
+                logger.info(
+                    "[TASK 1] %s batch(es) still in production. Skipping sync.",
+                    len(in_production),
+                )
+                return
+
+            from app.services.plc_write_service import get_plc_write_service
+
+            wanted = min(
+                settings.sync_batch_limit, get_plc_write_service().get_max_batch_slots()
             )
-            
+            mo_list = await _fetch_new_mos(db, wanted)
+            if not mo_list:
+                logger.info("[TASK 1] No new MO to send")
+                return
+
+            sync_mo_list_to_db(db, mo_list, commit=False)
+            names = [mo["mo_id"] for mo in mo_list]
+            batches = (
+                db.query(TableSmoBatch)
+                .filter(TableSmoBatch.mo_id.in_(names))
+                .order_by(TableSmoBatch.batch_no)
+                .all()
+            )
+            for batch in batches:
+                batch.plc_released = False  # type: ignore[assignment]
+
+            written = write_mo_batch_queue_to_plc(db, batches=batches, release=False)
+            if written != len(names):
+                raise RuntimeError(
+                    f"Partial PLC write (staged={len(names)}, written={written})"
+                )
+            db.commit()
+            release_pending_batches(db)
+            logger.info("[TASK 1] Sent %s MO(s) to PLC: %s", written, names)
+
         except WriteBatchQueueNotReadyError as exc:
             db.rollback()
-            logger.warning(
-                "[TASK 1] PLC write skipped this cycle: %s",
-                str(exc),
-            )
-        except Exception:
+            logger.warning("[TASK 1] PLC write skipped this cycle: %s", exc)
+        except Exception as exc:
             db.rollback()
+            logger.exception("[TASK 1] ERROR in auto-sync task: %s", exc)
             raise
         finally:
             db.close()
-            
-    except Exception as exc:
-        logger.exception("[TASK 1] ? ERROR in auto-sync task: %s", str(exc))
-        logger.error(f"[TASK 1-ERROR] Exception type: {type(exc).__name__}")
 
 
 async def plc_read_sync_task():
@@ -187,6 +201,9 @@ async def plc_read_sync_task():
         logger.debug("[TASK 2-DEBUG-1] Querying active batches from mo_batch...")
         db = SessionLocal()
         try:
+            # Lanjutkan pelepasan slot yang tertunda tanpa menunggu siklus Task 1.
+            async with _task1_lock:
+                release_pending_batches(db)
             stmt = select(TableSmoBatch).where(
                 TableSmoBatch.status_manufacturing.is_(False)
             )
@@ -368,6 +385,27 @@ async def process_completed_batches_task():
             except Exception as snap_err:
                 logger.warning("[TASK 3] Failed to capture mo_batch snapshot: %s", snap_err)
 
+            # Batch gagal: coba lagi pembatalan di Odoo yang belum berhasil.
+            failed_batches = db.execute(
+                select(TableSmoBatch).where(
+                    TableSmoBatch.status_operation.is_(True),
+                    TableSmoBatch.status_manufacturing.is_(False),
+                )
+            ).scalars().all()
+            for batch in failed_batches:
+                await get_plc_sync_service().cancel_failed_batch(db, batch)
+
+            held = db.execute(
+                select(TableSmoBatch).where(TableSmoBatch.hold_reason.is_not(None))
+            ).scalars().all()
+            for batch in held:
+                logger.error(
+                    "[TASK 3] Batch #%s (MO: %s) DITAHAN, perlu diperiksa operator: %s",
+                    batch.batch_no,
+                    batch.mo_id,
+                    batch.hold_reason,
+                )
+
             # Get ONLY completed batches that haven't been synced to Odoo yet
             # Condition: status_manufacturing = 1 AND update_odoo = False
             logger.debug("[TASK 3-DEBUG-1] Querying completed batches pending Odoo sync...")
@@ -377,7 +415,8 @@ async def process_completed_batches_task():
             stmt = select(TableSmoBatch).where(
                 and_(
                     TableSmoBatch.status_manufacturing.is_(True),
-                    TableSmoBatch.update_odoo.is_(False)
+                    TableSmoBatch.update_odoo.is_(False),
+                    TableSmoBatch.hold_reason.is_(None),
                 )
             )
             completed_batches = db.execute(stmt).scalars().all()
@@ -405,52 +444,7 @@ async def process_completed_batches_task():
                     logger.info(f"[TASK 3] Processing batch #{batch_no} (MO: {mo_id})...")
                     logger.debug(f"[TASK 3-DEBUG-5] Batch details: batch_no={batch_no}, mo_id={mo_id}, status={batch.status_manufacturing}, update_odoo={batch.update_odoo}")
                     
-                    # Prepare batch data untuk Odoo
-                    logger.debug(f"[TASK 3-DEBUG-6] Preparing batch payload for Odoo...")
-                    
-                    batch_data = {
-                        "status_manufacturing": 1,
-                        "actual_weight_quantity_finished_goods": (
-                            float(batch.actual_weight_quantity_finished_goods)  # type: ignore
-                            if batch.actual_weight_quantity_finished_goods is not None  # type: ignore
-                            else 0.0
-                        ),
-                    }
-                    
-                    logger.debug(f"[TASK 3-DEBUG-7] Weight: {batch_data['actual_weight_quantity_finished_goods']}")
-                    
-                    # Map actual consumption (DB field -> Odoo payload field)
-                    silo_consumption_count = 0
-                    for letter in "abcdefghijklm":
-                        actual_field = f"actual_consumption_silo_{letter}"
-                        consumption_field = f"consumption_silo_{letter}"
-                        
-                        if hasattr(batch, actual_field):
-                            value = getattr(batch, actual_field)
-                            if value is not None and value > 0:
-                                batch_data[consumption_field] = float(value)
-                                silo_consumption_count += 1
-                                logger.debug(f"[TASK 3-DEBUG-8] Silo {letter.upper()}: {value}")
-
-                    liquid_consumption_count = 0
-                    liquid_map = {
-                        "actual_consumption_lq_tetes": "consumption_lq_tetes",
-                        "actual_consumption_lq_fml": "consumption_lq_fml",
-                    }
-                    for actual_field, consumption_field in liquid_map.items():
-                        if hasattr(batch, actual_field):
-                            value = getattr(batch, actual_field)
-                            if value is not None and value > 0:
-                                batch_data[consumption_field] = float(value)
-                                liquid_consumption_count += 1
-                                logger.debug(
-                                    f"[TASK 3-DEBUG-8L] {consumption_field}: {value}"
-                                )
-                    
-                    logger.debug(
-                        f"[TASK 3-DEBUG-9] Total silos with consumption: {silo_consumption_count}, "
-                        f"liquids with consumption: {liquid_consumption_count}"
-                    )
+                    batch_data = build_odoo_batch_payload(batch)
                     logger.debug(f"[TASK 3-DEBUG-10] Complete batch payload: {batch_data}")
                     
                     # Send to Odoo
@@ -475,24 +469,9 @@ async def process_completed_batches_task():
                     
                     logger.debug(f"[TASK 3-DEBUG-13] Odoo response: {result}")
                     
-                    # Treat partial success as failure to avoid false archive
-                    consumption_details = (
-                        result.get("consumption", {}) or {}
-                    ).get("consumption_details", {}) or {}
-                    partial_success = consumption_details.get("partial_success", False)
-                    errors = consumption_details.get("errors") or []
-                    if partial_success or errors:
-                        logger.error(
-                            f"[TASK 3] ? Odoo sync PARTIAL/ERROR for batch #{batch_no} "
-                            f"(MO: {mo_id}). errors={errors}"
-                        )
-                        logger.debug(
-                            f"[TASK 3-DEBUG-13b] Odoo partial response: {consumption_details}"
-                        )
-                        failed_count += 1
-                        continue
-
-                    if result.get("success"):
+                    # Partial success counts as failure to avoid false archive
+                    sync_failure = get_sync_failure(result)
+                    if sync_failure is None:
                         logger.info(f"[TASK 3] ? Odoo sync SUCCESS for batch #{batch_no} (MO: {mo_id})")
                         logger.debug(f"[TASK 3-DEBUG-14] Odoo response message: {result.get('message', 'N/A')}")
                         
@@ -512,7 +491,7 @@ async def process_completed_batches_task():
                     
                     else:
                         # Odoo sync failed - keep batch in queue, will retry next cycle
-                        error_msg = result.get("error", "Unknown error")
+                        error_msg = sync_failure
                         logger.warning(
                             f"[TASK 3] ? Odoo sync FAILED for batch #{batch_no} (MO: {mo_id}): {error_msg}"
                         )

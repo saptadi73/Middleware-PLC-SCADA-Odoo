@@ -24,8 +24,37 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models.tablesmo_batch import TableSmoBatch
+from app.services.odoo_response import unwrap_odoo_response
 
 logger = logging.getLogger(__name__)
+
+
+def build_odoo_batch_payload(batch: TableSmoBatch) -> Dict[str, Any]:
+    """Payload process_batch_consumption dari nilai aktual (13 silo + tetes + FML)."""
+    weight = batch.actual_weight_quantity_finished_goods
+    payload: Dict[str, Any] = {
+        "status_manufacturing": 1,
+        "actual_weight_quantity_finished_goods": (
+            float(weight) if weight is not None else 0.0  # type: ignore[arg-type]
+        ),
+    }
+    tags = [f"silo_{letter}" for letter in "abcdefghijklm"] + ["lq_tetes", "lq_fml"]
+    for tag in tags:
+        value = getattr(batch, f"actual_consumption_{tag}")
+        if value is not None and value > 0:
+            payload[f"consumption_{tag}"] = float(value)
+    return payload
+
+
+def get_sync_failure(result: Dict[str, Any]) -> Optional[str]:
+    """Alasan gagal dari process_batch_consumption; sukses sebagian dihitung gagal."""
+    details = (result.get("consumption") or {}).get("consumption_details") or {}
+    errors = details.get("errors") or []
+    if errors:
+        return f"Odoo partial update: {errors}"
+    if not result.get("success"):
+        return str(result.get("error") or "Unknown error")
+    return None
 
 
 class OdooConsumptionService:
@@ -141,7 +170,8 @@ class OdooConsumptionService:
                 try:
                     async with httpx.AsyncClient(timeout=30.0) as client:
                         response = await client.post(auth_url, json=auth_payload)
-                        self._log_odoo_response(auth_url, response)
+                        # Body auth berisi session_id: jangan pernah dicatat ke log.
+                        logger.info("Odoo auth response status=%s", response.status_code)
 
                         if response.status_code >= 400:
                             logger.warning(
@@ -161,7 +191,7 @@ class OdooConsumptionService:
                             logger.warning(
                                 "Odoo auth not successful at %s: %s",
                                 auth_url,
-                                auth_data,
+                                unwrap_odoo_response(auth_data).get("message"),
                             )
                             continue
 
@@ -301,8 +331,7 @@ class OdooConsumptionService:
             self._log_odoo_response(update_endpoint, response)
             response.raise_for_status()
 
-            raw_data = response.json()
-            result_data = raw_data.get("result", raw_data)
+            result_data = unwrap_odoo_response(response.json())
             status = result_data.get("status")
             message = result_data.get("message")
             errors = result_data.get("errors", []) or []
@@ -570,7 +599,7 @@ class OdooConsumptionService:
                     self._log_odoo_response(consumption_url, response)
                     response.raise_for_status()
 
-                    result_data = response.json()
+                    result_data = unwrap_odoo_response(response.json())
                     results.append({
                         "product": product_key,
                         "quantity": quantity,
@@ -579,8 +608,11 @@ class OdooConsumptionService:
                     })
 
                     logger.info(
-                        f"Updated consumption for {product_key}: "
-                        f"{quantity} on MO {mo_id}"
+                        "Consumption %s qty=%s MO=%s: status=%s",
+                        product_key,
+                        quantity,
+                        mo_id,
+                        result_data.get("status"),
                     )
 
                 except Exception as e:
@@ -594,11 +626,17 @@ class OdooConsumptionService:
                         "error": str(e),
                     })
 
+            failed = [item for item in results if item.get("status") != "success"]
             return {
-                "success": True,
+                "success": bool(results) and not failed,
+                "error": (
+                    f"{len(failed)} item(s) rejected by Odoo: {failed}"
+                    if failed
+                    else (None if results else "No consumption quantity > 0")
+                ),
                 "mo_id": mo_id,
                 "equipment_id": equipment_id,
-                "items_updated": len(results),
+                "items_updated": len(results) - len(failed),
                 "details": results,
             }
 
@@ -720,8 +758,7 @@ class OdooConsumptionService:
             self._log_odoo_response(mark_done_url, response)
             response.raise_for_status()
 
-            raw_data = response.json()
-            result_data = raw_data.get("result", raw_data)
+            result_data = unwrap_odoo_response(response.json())
             status = result_data.get("status")
             message_text = result_data.get("message")
 
@@ -917,7 +954,10 @@ class OdooConsumptionService:
                     "run_mark_done is false; mark done not executed"
                 )
 
+            details = update_result["consumption_details"] or {}
             return {
+                "error": details.get("error")
+                or (None if consumption_entries else "No consumption values > 0 to send"),
                 "success": (
                     update_result["consumption_updated"]
                     or mark_done_result["mo_marked_done"]
@@ -980,7 +1020,7 @@ class OdooConsumptionService:
             self._log_odoo_response(cancel_url, response)
             
             if response.status_code == 200:
-                result = response.json()
+                result = unwrap_odoo_response(response.json())
                 
                 if result.get("status") == "success":
                     logger.info(

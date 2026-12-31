@@ -239,10 +239,10 @@ class PLCWriteService:
             
             # Convert to integer
             if isinstance(value, (int, float)):
-                int_value = int(value * scale)
+                int_value = round(value * scale)
             else:
                 try:
-                    int_value = int(float(value) * scale)
+                    int_value = round(float(value) * scale)
                 except (ValueError, TypeError):
                     raise ValueError(f"Cannot convert {value} to REAL")
             
@@ -538,6 +538,7 @@ class PLCWriteService:
         mo_batch_data: Dict[str, Any],
         batch_number: int = 1,
         skip_handshake_check: bool = False,
+        hold: bool = False,
     ) -> None:
         """
         Write data dari mo_batch table ke PLC mengikuti MASTER_BATCH_REFERENCE.json mapping.
@@ -545,6 +546,8 @@ class PLCWriteService:
         Args:
             mo_batch_data: Dictionary dengan data dari mo_batch table
             batch_number: Nomor slot batch PLC aktif sesuai MASTER_BATCH_REFERENCE
+            hold: True = biarkan status_read_data=1 sehingga PLC belum mengambil
+                slot ini; lepaskan nanti lewat handshake.release_write_slot()
         
         Field mapping:
             - BATCH: Nomor slot batch PLC aktif
@@ -643,7 +646,7 @@ class PLCWriteService:
                 logger.debug(f"Set operation field: {item['Informasi']} = {plc_data[item['Informasi']]}")
 
             if "status" in info and "read" in info:
-                plc_data[item["Informasi"]] = False
+                plc_data[item["Informasi"]] = hold
                 logger.debug(f"Set read flag field: {item['Informasi']} = {plc_data[item['Informasi']]}")
             
             if "weight" in info and "finished" in info:

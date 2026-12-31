@@ -51,7 +51,6 @@ class EquipmentFailureService:
                 response.raise_for_status()
                 
                 auth_data = response.json()
-                logger.debug(f"[Odoo Auth] Response data: {auth_data}")
                 
                 # Handle both direct status dan nested result.status
                 status = auth_data.get("status")
@@ -60,7 +59,7 @@ class EquipmentFailureService:
                     status = result.get("status")
                 
                 if status != "success":
-                    logger.error(f"[Odoo Auth] ✗ Authentication failed: {auth_data}")
+                    logger.error("[Odoo Auth] ✗ Authentication failed")
                     return None
                 
                 # Create new client dengan cookies
@@ -68,7 +67,6 @@ class EquipmentFailureService:
                 new_client = httpx.AsyncClient(timeout=30.0)
                 new_client.cookies.update(cookies)
                 logger.info(f"[Odoo Auth] ✓ Successfully authenticated with Odoo (cookies set)")
-                logger.debug(f"[Odoo Auth] Cookies: {dict(new_client.cookies)}")
                 return new_client
         
         except httpx.HTTPError as e:

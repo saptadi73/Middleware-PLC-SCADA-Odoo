@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.models.tablesmo_batch import TableSmoBatch
+from app.services.mo_batch_service import build_plc_batch_data
 from app.services.plc_write_service import (
     get_plc_write_batch_limit,
     get_plc_write_service,
@@ -160,6 +161,8 @@ async def write_mo_batch_to_plc(
         batch = (
             db.query(TableSmoBatch)
             .filter(TableSmoBatch.batch_no == request.batch_no)
+            # Batch lama yang menunggu sync bisa memakai nomor slot yang sama.
+            .order_by(TableSmoBatch.status_manufacturing, TableSmoBatch.status_operation)
             .first()
         )
         
@@ -169,35 +172,8 @@ async def write_mo_batch_to_plc(
                 detail=f"Batch {request.batch_no} not found in database",
             )
         
-        # Convert to dict
-        # Extract values to avoid Column type inference issues
-        consumption_val = batch.consumption  # type: ignore
-        actual_weight_val = batch.actual_weight_quantity_finished_goods  # type: ignore
-        
-        batch_data = {
-            "mo_id": batch.mo_id,
-            "consumption": float(consumption_val) if consumption_val is not None else 0.0,  # type: ignore
-            "equipment_id_batch": batch.equipment_id_batch,
-            "finished_goods": batch.finished_goods,
-            "status_manufacturing": batch.status_manufacturing or False,
-            "status_operation": batch.status_operation or False,
-            "actual_weight_quantity_finished_goods": (
-                float(actual_weight_val)  # type: ignore
-                if actual_weight_val is not None
-                else 0.0
-            ),
-        }
-        
-        # Add silo data
-        for letter in "abcdefghijklm":
-            batch_data[f"silo_{letter}"] = getattr(batch, f"silo_{letter}", None)
-            batch_data[f"component_silo_{letter}_name"] = getattr(
-                batch, f"component_silo_{letter}_name", None
-            )
-            batch_data[f"consumption_silo_{letter}"] = getattr(
-                batch, f"consumption_silo_{letter}", None
-            )
-        
+        batch_data = build_plc_batch_data(batch)
+
         # Write to PLC
         service = get_plc_write_service()
         service.write_mo_batch_to_plc(batch_data, request.plc_batch_slot)

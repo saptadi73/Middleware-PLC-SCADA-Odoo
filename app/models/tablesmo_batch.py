@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, Column, DateTime, Float, Integer, Numeric, String, text
+from sqlalchemy import Boolean, Column, DateTime, Float, Integer, Numeric, String, Text, text
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.db.base import Base
@@ -105,3 +105,10 @@ class TableSmoBatch(Base):
     # Used to skip Odoo cancel on retry, only attempt archive
     odoo_cancelled = Column(Boolean, nullable=False, server_default="false")
 
+    # False selama payload sudah ditulis ke PLC tetapi slot belum dilepas
+    # (status_read_data masih 1). Dipakai untuk melanjutkan setelah gangguan.
+    plc_released = Column(Boolean, nullable=False, server_default="true")
+
+    # Terisi bila batch selesai tetapi ada nilai PLC yang tidak masuk akal.
+    # Batch ditahan dari sync Odoo sampai diperiksa operator.
+    hold_reason = Column(Text, nullable=True)
