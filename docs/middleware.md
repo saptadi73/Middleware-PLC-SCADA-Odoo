@@ -1465,6 +1465,7 @@ dibutuhkan dan menyimpannya hanya selama tab terbuka.
 | `hold_reason` terisi di `mo_batch` | Batch selesai, tetapi ada angka PLC yang tidak wajar. Belum dikirim ke Odoo. | Cek angka di PLC. Untuk tetap mengirim tanpa angka itu: `POST /api/admin/manual/retry-push-odoo/{mo_id}?confirm_incomplete=true`, lalu lengkapi angkanya di Odoo. |
 | Ada data di `GET /api/admin/manual-weighing/unresolved` | Koneksi putus saat mengirim timbangan manual, sehingga tidak pasti apakah Odoo sudah mencatatnya. | Cek konsumsi MO di Odoo, lalu `POST /api/admin/manual-weighing/{id}/resolve?applied=true` bila sudah tercatat, atau `applied=false` agar dikirim ulang. |
 | Log menyebut MO melebihi kapasitas | Qty atau total bahan melebihi `EXPECTED_BATCH_MAX_KG` + `BATCH_WEIGHT_WARN_MARGIN_KG`. MO tidak dikirim. | Pecah MO di Odoo, atau ubah batas bila kapasitas mixer memang lebih besar. |
+| Log menyebut MO `TIDAK dikirim ke PLC` | Bahan belum terhubung ke silo, satuan bukan kg, atau format nomor MO tidak dikenal. | Lengkapi BoM/MO di Odoo sesuai alasan di log. |
 
 MO tidak ditandai Done secara otomatis. User memeriksa dan menyelesaikannya di Odoo.
 

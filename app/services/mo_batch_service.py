@@ -20,6 +20,10 @@ class WriteBatchQueueNotReadyError(RuntimeError):
     """Raised when PLC WRITE queue handshake is not ready yet."""
 
 
+# Sama dengan format yang diterima plc_read_service saat membaca balik dari PLC.
+PLC_MO_ID_PATTERN = re.compile(r"[A-Z0-9]{1,5}/MO/\d{4,8}")
+
+
 def _to_float(value: Optional[NumericValue]) -> float:
     if value is None:
         return 0.0
@@ -149,6 +153,29 @@ def find_batch_over_capacity(mo_data: Dict[str, Any], limit_kg: float) -> Option
     )
     if max(quantity, total) > limit_kg:
         return f"qty={quantity:g} kg, total bahan silo={total:g} kg, batas={limit_kg:g} kg"
+    return None
+
+
+def find_mo_setup_problem(mo_data: Dict[str, Any]) -> Optional[str]:
+    """Alasan data MO di Odoo belum layak diproduksi PLC, atau None bila siap."""
+    mo_id = str(mo_data.get("mo_id") or "")
+    if not PLC_MO_ID_PATTERN.fullmatch(mo_id):
+        return "format nomor MO tidak bisa dibaca balik dari PLC (harus seperti SP/MO/00001)"
+
+    targets = [
+        component
+        for component in mo_data.get("components_consumption", [])
+        if _extract_silo_number(component.get("equipment"))
+        and float(component.get("to_consume") or 0) > 0
+    ]
+    if not targets:
+        return "tidak ada bahan yang terhubung ke silo/tangki (isi SCADA Equipment di baris BoM)"
+
+    # PLC menimbang dalam kg; satuan lain (Units, bag) akan salah dibaca sebagai kg.
+    for item in [mo_data, *targets]:
+        uom = item.get("uom")
+        if uom and str(uom).strip().lower() != "kg":
+            return f"satuan {item.get('product_name')} adalah {uom}, harus kg"
     return None
 
 

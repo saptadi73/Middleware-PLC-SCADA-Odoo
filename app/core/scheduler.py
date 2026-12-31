@@ -22,6 +22,7 @@ from app.db.session import SessionLocal
 from app.services.mo_batch_service import (
     WriteBatchQueueNotReadyError,
     find_batch_over_capacity,
+    find_mo_setup_problem,
     release_pending_batches,
     sync_mo_list_to_db,
     write_mo_batch_queue_to_plc,
@@ -87,6 +88,10 @@ async def _fetch_new_mos(db: Session, wanted: int) -> list[dict[str, Any]]:
                     "'confirmed' di Odoo. Tidak dikirim lagi ke PLC.",
                     mo_id,
                 )
+                continue
+            problem = find_mo_setup_problem(mo)
+            if problem:
+                logger.error("[TASK 1] MO %s TIDAK dikirim ke PLC: %s.", mo_id, problem)
                 continue
             over_capacity = find_batch_over_capacity(mo, limit_kg)
             if over_capacity:

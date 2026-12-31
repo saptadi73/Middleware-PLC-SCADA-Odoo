@@ -136,6 +136,23 @@ def test_over_capacity_mo_is_skipped(plc, odoo, db):
     assert [b.mo_id for b in rows(db)] == ["WH/MO/00003"]
 
 
+@pytest.mark.parametrize("problem", ["no_silo", "units", "bag_component", "mo_name"])
+def test_mo_with_incomplete_odoo_setup_is_not_sent(plc, odoo, db, problem):
+    mo = make_mo(1)
+    if problem == "no_silo":
+        for component in mo["components_consumption"]:
+            component["equipment"] = None
+    elif problem == "units":
+        mo["uom"] = "Units"
+    elif problem == "bag_component":
+        mo["components_consumption"][0]["uom"] = "bag"
+    else:
+        mo["mo_id"] = "IJ010798"
+    odoo.mos = [mo, dict(make_mo(2), uom="kg")]
+    send()
+    assert [b.mo_id for b in rows(db)] == ["WH/MO/00002"]
+
+
 def test_same_silo_components_are_summed(plc, odoo, db):
     mo = make_mo(1, silo101=300)
     mo["components_consumption"].append(dict(mo["components_consumption"][0], to_consume=50))
