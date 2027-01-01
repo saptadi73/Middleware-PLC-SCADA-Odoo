@@ -934,7 +934,9 @@ class OdooConsumptionService:
                         mo_id=mo_id,
                         finished_qty=finished_qty,
                         equipment_id=equipment_id,
-                        auto_consume=True,
+                        # Pemakaian sudah dikirim dari nilai aktual PLC. Jangan minta
+                        # Odoo menghitung lagi dari BoM x qty MO.
+                        auto_consume=False,
                     )
                     mark_done_result["mo_marked_done"] = mark_done_result[
                         "mark_done_details"

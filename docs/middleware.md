@@ -1469,6 +1469,16 @@ dibutuhkan dan menyimpannya hanya selama tab terbuka.
 
 MO tidak ditandai Done secara otomatis. User memeriksa dan menyelesaikannya di Odoo.
 
+### Aturan angka kebutuhan bahan dari Odoo
+
+`to_consume` di `components_consumption` harus berupa **total kg untuk seluruh MO**, bukan per unit
+dan bukan angka BoM. Odoo mengambilnya dari raw move (`product_uom_qty`), yang sudah dihitung dari
+BoM x qty MO saat MO dibuat. Middleware meneruskannya ke PLC apa adanya, tanpa mengalikan lagi.
+
+Contoh: BoM 1 unit = 50 kg, MO 20 unit -> Odoo mengirim total 1.000 kg, PLC menerima 1.000 kg.
+
+Bila total bahan silo lebih dari 1,2 kali qty MO, MO tidak dikirim dan alasannya dicatat di log.
+
 ### Nama produk di PLC
 
 Tempat nama produk di PLC hanya 16 huruf. Middleware membuang internal reference (`[kode]`) dan

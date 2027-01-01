@@ -23,6 +23,9 @@ class WriteBatchQueueNotReadyError(RuntimeError):
 # Sama dengan format yang diterima plc_read_service saat membaca balik dari PLC.
 PLC_MO_ID_PATTERN = re.compile(r"[A-Z0-9]{1,5}/MO/\d{4,8}")
 
+# Bahan boleh sedikit lebih berat dari hasil (susut), tetapi tidak berlipat.
+MAX_MATERIAL_TO_QUANTITY_RATIO = 1.2
+
 
 def _to_float(value: Optional[NumericValue]) -> float:
     if value is None:
@@ -131,6 +134,8 @@ def _apply_component_to_batch(batch: TableSmoBatch, component: Dict[str, Any]) -
     component_name_field, consumption_field = _EQUIPMENT_NUMBER_TO_FIELDS[silo_number]
 
     component_name = component.get("product_name")
+    # to_consume dari Odoo sudah total untuk seluruh MO: dipakai apa adanya,
+    # tidak pernah dikalikan lagi dengan qty MO atau qty BoM.
     consumption_value = component.get("to_consume")
     if consumption_value is None:
         consumption_value = component.get("consumed")
@@ -176,6 +181,15 @@ def find_mo_setup_problem(mo_data: Dict[str, Any]) -> Optional[str]:
         uom = item.get("uom")
         if uom and str(uom).strip().lower() != "kg":
             return f"satuan {item.get('product_name')} adalah {uom}, harus kg"
+
+    # Tanda angka sudah dikalikan dua kali, misalnya BoM x qty MO di dua tempat.
+    quantity = float(mo_data.get("quantity") or 0)
+    total = sum(float(component["to_consume"]) for component in targets)
+    if total > quantity * MAX_MATERIAL_TO_QUANTITY_RATIO:
+        return (
+            f"total bahan silo {total:g} kg jauh melebihi qty MO {quantity:g} kg, "
+            "kemungkinan kebutuhan bahan terhitung dua kali"
+        )
     return None
 
 

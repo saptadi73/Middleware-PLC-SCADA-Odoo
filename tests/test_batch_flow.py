@@ -153,6 +153,43 @@ def test_mo_with_incomplete_odoo_setup_is_not_sent(plc, odoo, db, problem):
     assert [b.mo_id for b in rows(db)] == ["WH/MO/00002"]
 
 
+@pytest.mark.parametrize("bom_quantity", [1, 50, 1000, 7000])
+def test_odoo_quantities_reach_plc_without_multiplication(plc, odoo, db, bom_quantity):
+    mo = dict(make_mo(1, quantity=500, silo101=300.25, tetes=20), uom="kg")
+    mo["bom_components"] = [{"product_name": "Jagung", "quantity": bom_quantity}]
+    odoo.mos = [mo]
+    send()
+    words = plc.mem
+    assert words[7028] << 16 | words[7029] == 30025
+    assert words[7067] << 16 | words[7068] == 2000
+    assert words[7025] << 16 | words[7026] == 50000
+
+
+def test_mo_with_doubled_material_is_not_sent(plc, odoo, db):
+    # 500 kg, tetapi bahannya 1000 kg: masih muat di mixer, namun jelas terhitung dobel.
+    odoo.mos = [make_mo(1, quantity=500, silo101=960, tetes=40), make_mo(2)]
+    send()
+    assert [b.mo_id for b in rows(db)] == ["WH/MO/00002"]
+
+
+def test_odoo_is_never_asked_to_consume_from_bom(plc, odoo, db):
+    from app.services.odoo_consumption_service import get_consumption_service
+
+    asyncio.run(
+        get_consumption_service().process_batch_consumption(
+            "WH/MO/00001",
+            "PLC01",
+            {
+                "status_manufacturing": 1,
+                "run_mark_done": True,
+                "actual_weight_quantity_finished_goods": 990,
+                "consumption_silo_a": 600,
+            },
+        )
+    )
+    assert [call["auto_consume"] for call in odoo.sent("mark-done")] == [False]
+
+
 def test_same_silo_components_are_summed(plc, odoo, db):
     mo = make_mo(1, silo101=300)
     mo["components_consumption"].append(dict(mo["components_consumption"][0], to_consume=50))
