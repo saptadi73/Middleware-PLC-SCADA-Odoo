@@ -48,3 +48,29 @@ def test_silo_110_layout_from_live_snapshot(plc):
     data = get_plc_read_service().read_batch_data(1)
     assert data["silos"]["j"]["consumption"] == 107.0
     assert data["invalid_fields"] == []
+
+
+# Jawaban asli yang diterima dari PLC produksi untuk permintaan perangkat lain,
+# dan jawaban dengan perintah baca/tulis yang sama tetapi nomor urut berbeda.
+FOREIGN = [
+    bytes.fromhex("c000020001000008002001040000824320824647824b20825441824c55"),
+    bytes(10) + b"\1\1\0\0" + b"\x12\x34" * 77,
+    bytes(10) + b"\1\2\0\0",
+]
+
+
+def test_replies_for_other_devices_are_ignored(plc, monkeypatch):
+    from app.services import fins_client
+
+    monkeypatch.setattr(fins_client, "_sid_counter", iter(range(1, 256)))
+    plc.foreign_replies = FOREIGN
+    write()
+    plc.run_batch(1)
+    assert get_plc_read_service().read_batch_data(1)["mo_id"] == "WH/MO/00012"
+
+
+def test_foreign_reply_does_not_confirm_a_failed_write(plc):
+    plc.foreign_replies = FOREIGN
+    plc.fail_writes.add(7000)
+    with pytest.raises(Exception):
+        write()

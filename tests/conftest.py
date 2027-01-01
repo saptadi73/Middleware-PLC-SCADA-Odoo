@@ -18,6 +18,7 @@ import pytest
 class FakePLC:
     def __init__(self):
         self.mem = {}
+        self.foreign_replies = []  # jawaban milik perangkat lain
         self.fail_writes = set()  # alamat awal yang tidak dijawab
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
@@ -25,12 +26,14 @@ class FakePLC:
         threading.Thread(target=self._serve, daemon=True).start()
 
     def _serve(self):
-        header = bytes(10)
         while True:
             try:
                 data, peer = self.sock.recvfrom(4096)
             except OSError:
                 continue
+            header = bytes(9) + data[9:10]
+            for foreign in self.foreign_replies:
+                self.sock.sendto(foreign, peer)
             address, _, count = struct.unpack(">HBH", data[13:18])
             if data[11] == 1:
                 body = struct.pack(f">{count}H", *(self.mem.get(address + i, 0) for i in range(count)))
@@ -171,6 +174,7 @@ def _clean():
     Base.metadata.create_all(engine)
     _plc.mem.clear()
     _plc.fail_writes.clear()
+    _plc.foreign_replies.clear()
     _odoo.reset()
 
 
