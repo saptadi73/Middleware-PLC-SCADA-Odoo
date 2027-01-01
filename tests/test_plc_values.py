@@ -74,3 +74,30 @@ def test_foreign_reply_does_not_confirm_a_failed_write(plc):
     plc.fail_writes.add(7000)
     with pytest.raises(Exception):
         write()
+
+
+@pytest.mark.parametrize(
+    "odoo_name, expected",
+    [
+        ("[SPR/STOR/FG/KONS/4.3.2] JAB FEED PLUS 50 KG", "JF PLUS 50 KG"),
+        ("[SPR/STOR/FG/KONS/4.3.27] JAB FEED SUPER PLUS UVP", "JF SPR PLUS UVP"),
+        ("[40148] FMN", "FMN"),
+        ("JF SUPER 2A", "JF SUPER 2A"),
+        ("[X] PRODUK BARU NAMA PANJANG", "PRODUK BARU NAMA"),
+    ],
+)
+def test_product_name_has_no_internal_reference(plc, odoo_name, expected):
+    write(finished_goods=odoo_name)
+    for start in (7009, 7017):
+        words = [plc.mem[start + i] for i in range(8)]
+        text = "".join(chr(w >> 8) + chr(w & 0xFF) for w in words).rstrip("\0")
+        assert text == expected
+
+
+def test_short_product_names_fit_and_are_unique():
+    from app.services.plc_write_service import _load_plc_product_names
+
+    names = _load_plc_product_names()
+    assert all(len(short) <= 16 for short in names.values())
+    assert len(set(names.values())) == len(names)
+    assert all(key == key.upper() for key in names)

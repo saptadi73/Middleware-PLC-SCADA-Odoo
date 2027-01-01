@@ -1469,6 +1469,13 @@ dibutuhkan dan menyimpannya hanya selama tab terbuka.
 
 MO tidak ditandai Done secara otomatis. User memeriksa dan menyelesaikannya di Odoo.
 
+### Nama produk di PLC
+
+Tempat nama produk di PLC hanya 16 huruf. Middleware membuang internal reference (`[kode]`) dan
+memakai nama singkat dari `app/reference/PLC_PRODUCT_NAMES.json`. Nama lengkap tetap dipakai di
+Odoo dan database. Untuk produk baru dengan nama lebih dari 16 huruf, tambahkan nama singkatnya
+di file itu lalu restart middleware. Tanpa itu, namanya terpotong dan muncul peringatan di log.
+
 ### Menjalankan tes
 
 `pip install -r requirements-dev.txt`, lalu `pytest`. Tes di `tests/` memakai PLC, Odoo, dan

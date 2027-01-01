@@ -11,6 +11,7 @@ import re
 import socket
 import struct
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -20,6 +21,34 @@ from app.services.fins_frames import build_memory_write_frame, parse_memory_writ
 from app.services.plc_handshake_service import get_handshake_service
 
 logger = logging.getLogger(__name__)
+
+
+PLC_NAME_MAX_LENGTH = 16
+_PRODUCT_NAMES_FILE = Path(__file__).resolve().parent.parent / "reference" / "PLC_PRODUCT_NAMES.json"
+
+
+@lru_cache
+def _load_plc_product_names() -> Dict[str, str]:
+    return json.loads(_PRODUCT_NAMES_FILE.read_text(encoding="utf-8"))
+
+
+def to_plc_product_name(name: str) -> str:
+    """
+    Nama produk untuk PLC (maksimal 16 huruf), tanpa internal reference Odoo.
+
+    "[SPR/STOR/FG/KONS/4.3.2] JAB FEED PLUS 50 KG" -> "JF PLUS 50 KG"
+    Nama singkat diatur di app/reference/PLC_PRODUCT_NAMES.json.
+    """
+    clean = " ".join(re.sub(r"^\s*\[[^\]]*\]", "", name).split())
+    short = _load_plc_product_names().get(clean.upper(), clean)
+    if len(short) > PLC_NAME_MAX_LENGTH:
+        logger.warning(
+            "Nama produk '%s' lebih dari %s huruf dan terpotong di PLC. "
+            "Tambahkan nama singkat di PLC_PRODUCT_NAMES.json.",
+            clean,
+            PLC_NAME_MAX_LENGTH,
+        )
+    return short[:PLC_NAME_MAX_LENGTH]
 
 
 class PLCWriteService:
@@ -573,7 +602,9 @@ class PLCWriteService:
         # Build PLC write data following MASTER_BATCH_REFERENCE.json mapping
         # Truncate strings to 16 chars for ASCII fields (8 words max)
         mo_id = str(mo_batch_data.get("mo_id", ""))[:16]
-        finished_goods = str(mo_batch_data.get("finished_goods") or mo_batch_data.get("mo_id", ""))[:16]
+        finished_goods = to_plc_product_name(
+            str(mo_batch_data.get("finished_goods") or mo_batch_data.get("mo_id", ""))
+        )
         
         plc_data = {
             "BATCH": batch_number,
